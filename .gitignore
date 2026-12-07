@@ -1,0 +1,11 @@
+keys.json
+_toolchain/
+.gradle/
+build/
+app/build/
+local.properties
+*.apk
+dist/
+user_feedback/
+.claude/
+*.keystore

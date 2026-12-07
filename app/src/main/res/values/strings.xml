@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Mobile Assistant</string>
+    <string name="a11y_desc">Permite que Mobile Assistant lea la pantalla y toque, escriba y deslice en otras apps cuando tú se lo pidas (por ejemplo, darle play a un video). Las acciones de comprar, pagar, enviar o borrar siempre te piden confirmación.</string>
+</resources>

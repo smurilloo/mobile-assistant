@@ -1,0 +1,572 @@
+package com.mobileassistant.agent;
+
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.net.Uri;
+import android.os.Environment;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStreamWriter;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Tools the agent can call. Safety rule: nothing is deleted or overwritten without the user's
+ * explicit approval through {@link Confirmer}.
+ */
+public class Tools {
+
+    public interface Confirmer {
+        /** Blocks until the user answers. Returns true only if the user allowed the action. */
+        boolean confirm(String title, String detail);
+    }
+
+    private static final String UA =
+            "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36";
+
+    /**
+     * Shell commands that can delete, move or overwrite data. Any match requires confirmation.
+     */
+    private static final Pattern DESTRUCTIVE = Pattern.compile(
+            "(^|[\\s;&|`(])(sudo\\s+)?(rm|rmdir|unlink|shred|dd|mkfs[.\\w]*|truncate|wipe|mv|format|fdisk|parted)(\\s|$)"
+                    + "|\\s-delete\\b"
+                    + "|\\bpm\\s+(uninstall|clear|disable)"
+                    + "|\\bcmd\\s+package\\s+(uninstall|clear)"
+                    + "|\\breboot\\b"
+                    + "|\\bsed\\s+(-\\w*\\s+)*-i"
+                    + "|(^|[^>&0-9])>(?!>)(?!\\s*&)(?!\\s*/dev/null)");
+
+    private final Context ctx;
+    private final Confirmer confirmer;
+    private final ScreenTools screen;
+    private File cwd;
+    private volatile String userText = "";
+
+    /** The user's current request, used to honour an explicitly named browser/app. */
+    public void setUserText(String t) { userText = t == null ? "" : t; }
+
+    public Tools(Context ctx, Confirmer confirmer) {
+        this.ctx = ctx.getApplicationContext();
+        this.confirmer = confirmer;
+        this.screen = new ScreenTools(this.ctx, confirmer);
+        File ext = Environment.getExternalStorageDirectory();
+        this.cwd = (ext != null && ext.canRead()) ? ext : ctx.getFilesDir();
+    }
+
+    public String cwd() { return cwd.getAbsolutePath(); }
+
+    // ------------------------------------------------------------------ definitions
+
+    private static JSONObject fn(String name, String desc, JSONObject props, String... required) throws Exception {
+        JSONObject params = new JSONObject();
+        params.put("type", "object");
+        params.put("properties", props);
+        params.put("required", new JSONArray(Arrays.asList(required)));
+        JSONObject f = new JSONObject();
+        f.put("name", name);
+        f.put("description", desc);
+        f.put("parameters", params);
+        return new JSONObject().put("type", "function").put("function", f);
+    }
+
+    private static JSONObject prop(String type, String desc) throws Exception {
+        return new JSONObject().put("type", type).put("description", desc);
+    }
+
+    public static JSONArray definitions() {
+        try {
+            JSONArray a = new JSONArray();
+            a.put(fn("run_shell",
+                    "Run a command in the Android shell (/system/bin/sh with toybox: ls, cat, grep, find, cp, mkdir, ps, df, du, getprop, date, ping, curl if present, etc.). "
+                            + "Runs with this app's permissions (no root). The working directory persists between calls. "
+                            + "Commands that delete, move or overwrite data are shown to the user for approval first.",
+                    new JSONObject()
+                            .put("command", prop("string", "The shell command to run"))
+                            .put("timeout_seconds", prop("integer", "Max seconds to wait (default 60, max 600)")),
+                    "command"));
+            a.put(fn("read_file", "Read a text file from the phone.",
+                    new JSONObject()
+                            .put("path", prop("string", "Absolute path, or relative to the current directory"))
+                            .put("max_chars", prop("integer", "Max characters to return (default 20000)")),
+                    "path"));
+            a.put(fn("write_file", "Create a text file or append to one. Overwriting an existing file asks the user first.",
+                    new JSONObject()
+                            .put("path", prop("string", "Absolute path, or relative to the current directory"))
+                            .put("content", prop("string", "Text to write"))
+                            .put("append", prop("boolean", "Append instead of overwriting (default false)")),
+                    "path", "content"));
+            a.put(fn("list_dir", "List a directory with sizes and dates.",
+                    new JSONObject().put("path", prop("string", "Directory path (default: current directory)"))));
+            a.put(fn("delete_path", "Delete a file or directory. ALWAYS asks the user for approval; never delete by other means.",
+                    new JSONObject()
+                            .put("path", prop("string", "File or directory to delete"))
+                            .put("reason", prop("string", "Why it should be deleted, shown to the user")),
+                    "path", "reason"));
+            a.put(fn("web_search", "Search the web and return the top results (title, URL, snippet).",
+                    new JSONObject()
+                            .put("query", prop("string", "Search query"))
+                            .put("max_results", prop("integer", "Default 8")),
+                    "query"));
+            a.put(fn("fetch_url", "Download a web page or API URL and return its readable text (HTML is converted to text).",
+                    new JSONObject()
+                            .put("url", prop("string", "http(s) URL"))
+                            .put("max_chars", prop("integer", "Max characters to return (default 15000)")),
+                    "url"));
+            a.put(fn("open_url", "Open a URL (web page, YouTube, maps, tel:, mailto:…) so the user sees it. "
+                            + "IMPORTANT: if the user names a browser or app (Brave, Chrome, Firefox…), pass it in 'app' — "
+                            + "otherwise Android opens the default app (e.g. YouTube links open the YouTube app).",
+                    new JSONObject()
+                            .put("url", prop("string", "URL or URI to open"))
+                            .put("app", prop("string", "Optional app that must open it: name (e.g. 'Brave') or package (com.brave.browser)")),
+                    "url"));
+            a.put(fn("list_apps", "List installed apps that can be launched (label | package).",
+                    new JSONObject().put("filter", prop("string", "Optional text to filter by name or package"))));
+            a.put(fn("launch_app", "Open an installed app by package name or app label.",
+                    new JSONObject().put("app", prop("string", "Package name (com.example.app) or visible app name")), "app"));
+            a.put(fn("screen_read",
+                    "Read what is on the screen right now (any app): elements with index, type, text and center coordinates. "
+                            + "Use it after opening an app/page to see what to tap. Needs screen control enabled.",
+                    new JSONObject().put("wait_ms", prop("integer", "Wait before reading so the page loads (default 1500)"))));
+            a.put(fn("screen_tap", "Tap an element on the screen: by index from the last screen_read, by its visible text, or by x,y coordinates.",
+                    new JSONObject()
+                            .put("index", prop("integer", "Element index from screen_read"))
+                            .put("text", prop("string", "Visible text or description of the element"))
+                            .put("x", prop("integer", "X coordinate in pixels"))
+                            .put("y", prop("integer", "Y coordinate in pixels"))));
+            a.put(fn("screen_type", "Type text into a text field on screen (the focused one, or the one matching 'target').",
+                    new JSONObject()
+                            .put("text", prop("string", "Text to type"))
+                            .put("target", prop("string", "Optional: label/hint/id of the field"))
+                            .put("submit", prop("boolean", "Press Enter/search after typing (default false)")),
+                    "text"));
+            a.put(fn("screen_scroll", "Scroll the screen.",
+                    new JSONObject().put("direction", prop("string", "down (see content below), up, left or right")), "direction"));
+            a.put(fn("press_key", "Press a system key: back, home, recents, notifications, quick_settings, lock_screen, screenshot.",
+                    new JSONObject().put("key", prop("string", "Key name")), "key"));
+            return a;
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    // ------------------------------------------------------------------ dispatch
+
+    public String execute(String name, JSONObject args) {
+        try {
+            switch (name) {
+                case "run_shell": return runShell(args.getString("command"), args.optInt("timeout_seconds", 60));
+                case "read_file": return readFile(args.getString("path"), args.optInt("max_chars", 20000));
+                case "write_file": return writeFile(args.getString("path"), args.getString("content"), args.optBoolean("append", false));
+                case "list_dir": return listDir(args.optString("path", ""));
+                case "delete_path": return deletePath(args.getString("path"), args.optString("reason", ""));
+                case "web_search": return webSearch(args.getString("query"), args.optInt("max_results", 8));
+                case "fetch_url": return fetchUrl(args.getString("url"), args.optInt("max_chars", 15000));
+                case "open_url": return openUrl(args.getString("url"), args.optString("app", ""));
+                case "screen_read": return screen.read(args.optInt("wait_ms", 1500));
+                case "screen_tap": return screen.tap(args.optInt("index", -1), args.optString("text", ""),
+                        args.optInt("x", -1), args.optInt("y", -1));
+                case "screen_type": return screen.type(args.getString("text"), args.optString("target", ""), args.optBoolean("submit", false));
+                case "screen_scroll": return screen.swipe(args.optString("direction", "down"));
+                case "press_key": return screen.key(args.getString("key"));
+                case "list_apps": return listApps(args.optString("filter", ""));
+                case "launch_app": return launchApp(args.getString("app"));
+                default: return "ERROR: unknown tool '" + name + "'";
+            }
+        } catch (Exception e) {
+            return "ERROR: " + e.getClass().getSimpleName() + ": " + e.getMessage();
+        }
+    }
+
+    private File resolve(String path) {
+        if (path == null || path.trim().isEmpty()) return cwd;
+        path = path.trim();
+        if (path.equals("~")) return ctx.getFilesDir();
+        if (path.startsWith("~/")) return new File(ctx.getFilesDir(), path.substring(2));
+        File f = new File(path);
+        return f.isAbsolute() ? f : new File(cwd, path);
+    }
+
+    // ------------------------------------------------------------------ shell
+
+    public static boolean isDestructive(String cmd) {
+        return DESTRUCTIVE.matcher(cmd).find();
+    }
+
+    private String runShell(String command, int timeout) throws Exception {
+        timeout = Math.max(1, Math.min(timeout, 600));
+        boolean destructive = isDestructive(command);
+        if (destructive || Prefs.confirmAllShell(ctx)) {
+            String title = destructive ? "⚠️ Comando que puede borrar/modificar datos" : "Ejecutar comando";
+            if (!confirmer.confirm(title, "Directorio: " + cwd + "\n\n$ " + command)) {
+                return "DENIED: the user did not allow this command. Do not try to achieve the same effect another way; ask the user instead.";
+            }
+        }
+        // Track `cd` so the working directory persists between calls.
+        String marker = "__CWD_MARKER__";
+        String wrapped = command + "\n__rc=$?; echo; echo " + marker + "; pwd; exit $__rc";
+        ProcessBuilder pb = new ProcessBuilder("sh", "-c", wrapped);
+        pb.directory(cwd.isDirectory() ? cwd : ctx.getFilesDir());
+        pb.redirectErrorStream(true);
+        pb.environment().put("HOME", ctx.getFilesDir().getAbsolutePath());
+        pb.environment().put("TMPDIR", ctx.getCacheDir().getAbsolutePath());
+        Process p = pb.start();
+        p.getOutputStream().close();
+        StringBuilder out = new StringBuilder();
+        Thread reader = new Thread(() -> {
+            try (InputStream in = p.getInputStream()) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    synchronized (out) {
+                        if (out.length() < 200000) out.append(new String(buf, 0, n, StandardCharsets.UTF_8));
+                    }
+                }
+            } catch (Exception ignored) {}
+        });
+        reader.start();
+        boolean finished = p.waitFor(timeout, TimeUnit.SECONDS);
+        if (!finished) p.destroyForcibly();
+        reader.join(2000);
+        String text;
+        synchronized (out) { text = out.toString(); }
+        int idx = text.lastIndexOf(marker);
+        if (idx >= 0) {
+            String newCwd = text.substring(idx + marker.length()).trim();
+            File f = new File(newCwd);
+            if (f.isDirectory()) cwd = f;
+            text = text.substring(0, idx).replaceAll("\\n$", "");
+        }
+        String status = finished ? "exit code " + p.exitValue() : "TIMEOUT after " + timeout + "s (process killed)";
+        return clip(text, 12000) + "\n[" + status + ", cwd=" + cwd + "]";
+    }
+
+    // ------------------------------------------------------------------ files
+
+    private String readFile(String path, int max) throws Exception {
+        File f = resolve(path);
+        if (!f.exists()) return "ERROR: not found: " + f;
+        if (f.isDirectory()) return listDir(f.getAbsolutePath());
+        byte[] data;
+        try (FileInputStream in = new FileInputStream(f)) {
+            int len = (int) Math.min(f.length(), Math.max(max, 1000) * 4L);
+            data = new byte[len];
+            int off = 0, n;
+            while (off < len && (n = in.read(data, off, len - off)) > 0) off += n;
+            if (off < len) data = Arrays.copyOf(data, off);
+        }
+        String s = new String(data, StandardCharsets.UTF_8);
+        return "File " + f + " (" + f.length() + " bytes):\n" + clip(s, max);
+    }
+
+    private String writeFile(String path, String content, boolean append) throws Exception {
+        File f = resolve(path);
+        if (f.isDirectory()) return "ERROR: is a directory: " + f;
+        if (f.exists() && !append) {
+            if (!confirmer.confirm("⚠️ Sobrescribir archivo",
+                    "El archivo ya existe y su contenido será reemplazado:\n" + f + " (" + f.length() + " bytes)")) {
+                return "DENIED: the user did not allow overwriting " + f + ". You may write to a different file name.";
+            }
+        }
+        File parent = f.getParentFile();
+        if (parent != null && !parent.exists()) parent.mkdirs();
+        try (OutputStreamWriter w = new OutputStreamWriter(new FileOutputStream(f, append), StandardCharsets.UTF_8)) {
+            w.write(content);
+        }
+        return (append ? "Appended " : "Wrote ") + content.length() + " chars to " + f;
+    }
+
+    private String listDir(String path) {
+        File d = resolve(path);
+        if (!d.exists()) return "ERROR: not found: " + d;
+        File[] files = d.listFiles();
+        if (files == null) return "ERROR: cannot read " + d + " (permission denied? grant 'All files access' in the app menu)";
+        Arrays.sort(files, (a, b) -> {
+            if (a.isDirectory() != b.isDirectory()) return a.isDirectory() ? -1 : 1;
+            return a.getName().compareToIgnoreCase(b.getName());
+        });
+        SimpleDateFormat df = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US);
+        StringBuilder sb = new StringBuilder(d.getAbsolutePath()).append(" (").append(files.length).append(" entries)\n");
+        int count = 0;
+        for (File f : files) {
+            if (++count > 500) { sb.append("… (truncated)\n"); break; }
+            sb.append(f.isDirectory() ? "[DIR] " : "      ")
+                    .append(f.getName())
+                    .append(f.isDirectory() ? "/" : "  " + human(f.length()))
+                    .append("  ").append(df.format(new Date(f.lastModified()))).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private String deletePath(String path, String reason) {
+        File f = resolve(path);
+        if (!f.exists()) return "ERROR: not found: " + f;
+        String what = f.isDirectory() ? "la carpeta (y TODO su contenido)" : "el archivo";
+        String detail = "El asistente quiere borrar " + what + ":\n\n" + f
+                + (f.isFile() ? " (" + human(f.length()) + ")" : "")
+                + (reason.isEmpty() ? "" : "\n\nMotivo: " + reason)
+                + "\n\nEsta acción no se puede deshacer.";
+        if (!confirmer.confirm("🗑️ ¿Borrar?", detail)) {
+            return "DENIED: the user did not allow deleting " + f + ". Do not retry or delete it another way.";
+        }
+        int[] n = {0};
+        boolean ok = deleteRec(f, n);
+        return (ok ? "Deleted " : "Partially deleted ") + f + " (" + n[0] + " items)";
+    }
+
+    private static boolean deleteRec(File f, int[] n) {
+        boolean ok = true;
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) for (File k : kids) ok &= deleteRec(k, n);
+        }
+        if (f.delete()) n[0]++; else ok = false;
+        return ok;
+    }
+
+    // ------------------------------------------------------------------ web
+
+    private static HttpURLConnection openHttp(String url) throws Exception {
+        HttpURLConnection con = (HttpURLConnection) new URL(url).openConnection();
+        con.setConnectTimeout(20000);
+        con.setReadTimeout(40000);
+        con.setInstanceFollowRedirects(true);
+        con.setRequestProperty("User-Agent", UA);
+        con.setRequestProperty("Accept-Language", "es,en;q=0.8");
+        return con;
+    }
+
+    private static String httpGet(String url, int maxBytes) throws Exception {
+        HttpURLConnection con = openHttp(url);
+        try {
+            int code = con.getResponseCode();
+            InputStream in = code >= 400 ? con.getErrorStream() : con.getInputStream();
+            if (in == null) return "";
+            byte[] buf = new byte[16384];
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            int n;
+            while ((n = in.read(buf)) > 0 && bo.size() < maxBytes) bo.write(buf, 0, n);
+            in.close();
+            String body = bo.toString("UTF-8");
+            if (code >= 400) throw new Exception("HTTP " + code);
+            return body;
+        } finally {
+            con.disconnect();
+        }
+    }
+
+    private String webSearch(String query, int max) throws Exception {
+        max = Math.max(1, Math.min(max, 15));
+        String q = URLEncoder.encode(query, "UTF-8");
+        List<String[]> results = new ArrayList<>();
+        try {
+            String html = httpGet("https://html.duckduckgo.com/html/?q=" + q, 1_500_000);
+            Matcher m = Pattern.compile("class=\"result__a\"[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>(.*?)(?=class=\"result__a\"|$)",
+                    Pattern.DOTALL).matcher(html);
+            while (m.find() && results.size() < max) {
+                String href = m.group(1).replace("&amp;", "&");
+                Matcher u = Pattern.compile("uddg=([^&]+)").matcher(href);
+                if (u.find()) href = URLDecoder.decode(u.group(1), "UTF-8");
+                if (href.startsWith("//")) href = "https:" + href;
+                if (href.contains("duckduckgo.com/y.js")) continue; // ads
+                String snippet = "";
+                Matcher s = Pattern.compile("class=\"result__snippet\"[^>]*>(.*?)</a>", Pattern.DOTALL).matcher(m.group(3));
+                if (s.find()) snippet = htmlToText(s.group(1));
+                results.add(new String[]{htmlToText(m.group(2)), href, snippet});
+            }
+        } catch (Exception ignored) {}
+        if (results.isEmpty()) {
+            String html = httpGet("https://www.bing.com/search?q=" + q, 1_500_000);
+            Matcher m = Pattern.compile("<li class=\"b_algo\"(.*?)</li>", Pattern.DOTALL).matcher(html);
+            while (m.find() && results.size() < max) {
+                String block = m.group(1);
+                Matcher a = Pattern.compile("<h2[^>]*>\\s*<a[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>", Pattern.DOTALL).matcher(block);
+                if (!a.find()) continue;
+                String snippet = "";
+                Matcher p = Pattern.compile("<p[^>]*>(.*?)</p>", Pattern.DOTALL).matcher(block);
+                if (p.find()) snippet = htmlToText(p.group(1));
+                results.add(new String[]{htmlToText(a.group(2)), a.group(1).replace("&amp;", "&"), snippet});
+            }
+        }
+        if (results.isEmpty()) return "No results (the search engine may have blocked the request). Try fetch_url on a specific site.";
+        StringBuilder sb = new StringBuilder("Results for: " + query + "\n\n");
+        int i = 1;
+        for (String[] r : results) sb.append(i++).append(". ").append(r[0]).append("\n   ").append(r[1]).append("\n   ").append(r[2]).append("\n\n");
+        return sb.toString();
+    }
+
+    private String fetchUrl(String url, int max) throws Exception {
+        if (!url.matches("(?i)^https?://.*")) url = "https://" + url;
+        HttpURLConnection con = openHttp(url);
+        String type;
+        String body;
+        int code;
+        try {
+            code = con.getResponseCode();
+            type = String.valueOf(con.getContentType());
+            InputStream in = code >= 400 ? con.getErrorStream() : con.getInputStream();
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            if (in != null) {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) > 0 && bo.size() < 3_000_000) bo.write(buf, 0, n);
+                in.close();
+            }
+            body = bo.toString("UTF-8");
+            url = con.getURL().toString();
+        } finally {
+            con.disconnect();
+        }
+        String text = type.contains("html") || body.trim().startsWith("<") ? htmlToText(body) : body;
+        return "URL: " + url + "\nHTTP " + code + " (" + type + ")\n\n" + clip(text, max);
+    }
+
+    static String htmlToText(String html) {
+        String s = html;
+        Matcher t = Pattern.compile("<title[^>]*>(.*?)</title>", Pattern.DOTALL | Pattern.CASE_INSENSITIVE).matcher(s);
+        String title = t.find() ? t.group(1).trim() : "";
+        s = s.replaceAll("(?is)<(script|style|noscript|svg|head|template)[^>]*>.*?</\\1>", " ");
+        s = s.replaceAll("(?is)<!--.*?-->", " ");
+        s = s.replaceAll("(?i)<a\\s[^>]*href=\"(https?://[^\"]+)\"[^>]*>", "[$1] ");
+        s = s.replaceAll("(?i)<(br|/p|/div|/h[1-6]|/li|/tr|/section|/article|/header|/footer)[^>]*>", "\n");
+        s = s.replaceAll("(?i)<li[^>]*>", "\n• ");
+        s = s.replaceAll("<[^>]+>", " ");
+        s = s.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+                .replace("&quot;", "\"").replace("&#39;", "'").replace("&#x27;", "'");
+        s = s.replaceAll("[ \\t\\x0B\\f\\r]+", " ").replaceAll("\\n\\s*\\n+", "\n\n").trim();
+        // Drop link URLs when they make the text unreadably long.
+        if (s.length() > 40000) s = s.replaceAll("\\[https?://[^\\]]+\\] ", "");
+        return title.isEmpty() ? s : "Title: " + title + "\n\n" + s;
+    }
+
+    /** Browsers the user may name; used when the model forgets to pass 'app'. */
+    private static final String[][] BROWSERS = {
+            {"brave", "com.brave.browser"}, {"chrome", "com.android.chrome"}, {"firefox", "org.mozilla.firefox"},
+            {"edge", "com.microsoft.emmx"}, {"opera", "com.opera.browser"}, {"vivaldi", "com.vivaldi.browser"},
+            {"duckduckgo", "com.duckduckgo.mobile.android"}, {"samsung internet", "com.sec.android.app.sbrowser"},
+            {"mi browser", "com.mi.globalbrowser"}, {"tor", "org.torproject.torbrowser"},
+    };
+
+    private boolean installed(String pkg) {
+        try { ctx.getPackageManager().getPackageInfo(pkg, 0); return true; } catch (Exception e) { return false; }
+    }
+
+    private String browserNamedByUser() {
+        String t = " " + userText.toLowerCase(Locale.ROOT) + " ";
+        for (String[] b : BROWSERS) {
+            if (Pattern.compile("\\b" + Pattern.quote(b[0]) + "\\b").matcher(t).find() && installed(b[1])) return b[1];
+        }
+        return null;
+    }
+
+    private String appLabel(String pkg) {
+        try {
+            PackageManager pm = ctx.getPackageManager();
+            return String.valueOf(pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)));
+        } catch (Exception e) { return pkg; }
+    }
+
+    private String openUrl(String url, String app) {
+        Uri uri = Uri.parse(url.contains(":") ? url : "https://" + url);
+        PackageManager pm = ctx.getPackageManager();
+        String pkg = null;
+        if (app != null && !app.trim().isEmpty()) {
+            pkg = resolvePackage(app.trim());
+            if (pkg == null) return "ERROR: app '" + app + "' is not installed (use list_apps). Nothing was opened.";
+        } else {
+            pkg = browserNamedByUser();
+        }
+        Intent i = new Intent(Intent.ACTION_VIEW, uri);
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (pkg != null) {
+            i.setPackage(pkg);
+            i.putExtra("create_new_tab", true);
+            i.putExtra(android.provider.Browser.EXTRA_APPLICATION_ID, pkg);
+            try {
+                ctx.startActivity(i);
+            } catch (android.content.ActivityNotFoundException e) {
+                return "ERROR: " + appLabel(pkg) + " cannot open this URL. Nothing was opened.";
+            }
+            return "Opened " + uri + " in " + appLabel(pkg) + " (" + pkg + ")";
+        }
+        ResolveInfo ri = pm.resolveActivity(i, PackageManager.MATCH_DEFAULT_ONLY);
+        ctx.startActivity(i);
+        String handler = ri == null || ri.activityInfo == null ? "the default app" : appLabel(ri.activityInfo.packageName);
+        return "Opened " + uri + " with " + handler;
+    }
+
+    /** Package name for an app given as package or visible label (exact match first). */
+    private String resolvePackage(String app) {
+        if (installed(app)) return app;
+        String a = app.toLowerCase(Locale.ROOT);
+        for (String[] b : BROWSERS) if (a.equals(b[0]) && installed(b[1])) return b[1];
+        PackageManager pm = ctx.getPackageManager();
+        Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+        List<ResolveInfo> list = pm.queryIntentActivities(main, 0);
+        for (ResolveInfo ri : list)
+            if (String.valueOf(ri.loadLabel(pm)).toLowerCase(Locale.ROOT).equals(a)) return ri.activityInfo.packageName;
+        for (ResolveInfo ri : list)
+            if (String.valueOf(ri.loadLabel(pm)).toLowerCase(Locale.ROOT).contains(a)) return ri.activityInfo.packageName;
+        return null;
+    }
+
+    // ------------------------------------------------------------------ apps
+
+    private String listApps(String filter) {
+        PackageManager pm = ctx.getPackageManager();
+        Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+        List<ResolveInfo> list = pm.queryIntentActivities(main, 0);
+        List<String> rows = new ArrayList<>();
+        String f = filter.toLowerCase(Locale.ROOT);
+        for (ResolveInfo ri : list) {
+            String label = String.valueOf(ri.loadLabel(pm));
+            String pkg = ri.activityInfo.packageName;
+            if (f.isEmpty() || label.toLowerCase(Locale.ROOT).contains(f) || pkg.toLowerCase(Locale.ROOT).contains(f))
+                rows.add(label + " | " + pkg);
+        }
+        java.util.Collections.sort(rows, String.CASE_INSENSITIVE_ORDER);
+        return rows.isEmpty() ? "No apps found" : rows.size() + " apps:\n" + String.join("\n", rows);
+    }
+
+    private String launchApp(String app) {
+        String pkg = resolvePackage(app);
+        Intent launch = pkg == null ? null : ctx.getPackageManager().getLaunchIntentForPackage(pkg);
+        if (launch == null) return "ERROR: app not found: " + app + " (use list_apps)";
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        ctx.startActivity(launch);
+        return "Launched " + appLabel(pkg) + " (" + pkg + ")";
+    }
+
+    // ------------------------------------------------------------------ helpers
+
+    static String clip(String s, int max) {
+        if (s.length() <= max) return s;
+        return s.substring(0, max) + "\n… [truncated, " + (s.length() - max) + " more chars]";
+    }
+
+    static String human(long b) {
+        if (b < 1024) return b + " B";
+        if (b < 1024 * 1024) return String.format(Locale.US, "%.1f KB", b / 1024.0);
+        if (b < 1024L * 1024 * 1024) return String.format(Locale.US, "%.1f MB", b / 1048576.0);
+        return String.format(Locale.US, "%.2f GB", b / 1073741824.0);
+    }
+}
