@@ -69,6 +69,7 @@ public class Tools {
         this.ctx = ctx.getApplicationContext();
         this.confirmer = confirmer;
         this.screen = new ScreenTools(this.ctx, confirmer);
+        ChessTools.init(this.ctx);
         File ext = Environment.getExternalStorageDirectory();
         this.cwd = (ext != null && ext.canRead()) ? ext : ctx.getFilesDir();
     }
@@ -222,7 +223,8 @@ public class Tools {
                             .put("app", prop("string", "With puzzle='screen': app showing the board (default Brave)"))
                             .put("fen", prop("string", "FEN of the position (if not a Lichess puzzle)"))
                             .put("moves_played", prop("integer", "For puzzles: how many solution moves (both sides) were already played on the board (default 0)"))
-                            .put("top", prop("integer", "How many best moves to return (default 4, max 5)"))));
+                            .put("top", prop("integer", "How many best moves to return (default 4, max 5)"))
+                            .put("seconds", prop("integer", "Engine thinking time (default 12, max 60). More = deeper and stronger."))));
             return a;
         } catch (Exception e) {
             throw new RuntimeException(e);
@@ -262,8 +264,9 @@ public class Tools {
                     String pz = args.optString("puzzle", "").trim();
                     String fen = args.optString("fen", "").trim();
                     if (pz.equalsIgnoreCase("screen") || (pz.isEmpty() && fen.isEmpty()))
-                        return chessFromScreen(args.optString("app", ""), args.optInt("moves_played", 0), args.optInt("top", 4));
-                    return ChessTools.analyze(pz, fen, args.optInt("moves_played", 0), args.optInt("top", 4));
+                        return chessFromScreen(args.optString("app", ""), args.optInt("moves_played", 0), args.optInt("top", 4),
+                                args.optInt("seconds", 0));
+                    return ChessTools.analyze(pz, fen, args.optInt("moves_played", 0), args.optInt("top", 4), args.optInt("seconds", 0));
                 }
                 case "sound_alerts": return soundAlerts(args);
                 case "list_apps": return listApps(args.optString("filter", ""));
@@ -659,7 +662,7 @@ public class Tools {
         }
     }
 
-    private String chessFromScreen(String app, int movesPlayed, int top) throws Exception {
+    private String chessFromScreen(String app, int movesPlayed, int top, int seconds) throws Exception {
         if (ScreenService.get() == null) return ScreenTools.NOT_ENABLED + "\nUse setup(action='check') and guide the user.";
         String pkg = resolvePackage(app == null || app.trim().isEmpty() ? "Brave" : app.trim());
         if (pkg == null) return "ERROR: app not installed: " + app;
@@ -672,7 +675,7 @@ public class Tools {
             if (text.isEmpty()) return "BLOCKED or unreadable screen. " + screen.read(0, "");
             String id = ChessTools.findPuzzleIdInText(text);
             if (id != null) {
-                return "Found Lichess puzzle id " + id + " on the page.\n" + ChessTools.analyze(id, "", movesPlayed, top);
+                return "Found Lichess puzzle id " + id + " on the page.\n" + ChessTools.analyze(id, "", movesPlayed, top, seconds);
             }
             if (attempt < 2) { screen.swipe("down"); Thread.sleep(1200); }
         }
@@ -694,7 +697,7 @@ public class Tools {
         }
         return "No puzzle id on the page; board read from a temporary screenshot by " + a.model
                 + ". WARNING: image reading can confuse pieces; tell the user to check this position: " + fen + "\n\n"
-                + ChessTools.analyze("", fen, 0, top);
+                + ChessTools.analyze("", fen, 0, top, seconds);
     }
 
     // ------------------------------------------------------------------ screen control settings

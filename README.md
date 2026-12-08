@@ -9,6 +9,10 @@ usando cualquier LLM con API compatible con OpenAI (OpenRouter por defecto con N
 - Proveedor, modelo y API key configurables por proveedor en Ajustes.
 - Se actualiza sola desde los Releases de este repositorio (menú ⋮ > Buscar actualización).
 
+El análisis de ajedrez usa [Stockfish](https://stockfishchess.org) 19 (GPLv3) a máxima fuerza dentro del teléfono
+(arm64). Código fuente del motor: https://github.com/official-stockfish/Stockfish/tree/sf_19 — `release.sh` lo descarga
+del release oficial y lo incluye en el APK como `libstockfish.so`.
+
 Los APK publicados aquí **no** contienen ninguna API key: configúrala en Ajustes.
 
 ## Publicar una versión

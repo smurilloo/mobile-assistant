@@ -9,3 +9,4 @@ dist/
 user_feedback/
 .claude/
 *.keystore
+app/src/main/jniLibs/

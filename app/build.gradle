@@ -19,12 +19,15 @@ android {
         applicationId "com.mobileassistant.agent"
         minSdk 26
         targetSdk 34
-        versionCode 6
-        versionName "1.5"
+        versionCode 7
+        versionName "1.6"
         buildConfigField "String", "DEFAULT_OPENROUTER_KEY", "\"${defaultKey}\""
         buildConfigField "String", "UPDATE_REPO", "\"smurilloo/mobile-assistant\""
     }
     buildFeatures { buildConfig true }
+    // Stockfish (src/main/jniLibs/arm64-v8a/libstockfish.so) is an executable: it must be extracted on install
+    // so it can be run from the app's native library folder.
+    packagingOptions { jniLibs { useLegacyPackaging true } }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17

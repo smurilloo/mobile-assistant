@@ -9,6 +9,15 @@ cd "$(dirname "$0")"
 VERSION="$1"; NOTES="${2:-Nueva versión}"
 CODE=$(( $(grep -oP 'versionCode \K[0-9]+' app/build.gradle) + 1 ))
 sed -i "s/versionCode [0-9]*/versionCode $CODE/; s/versionName \"[^\"]*\"/versionName \"$VERSION\"/" app/build.gradle
+# Stockfish engine bundled in the APK (GPLv3, source: https://github.com/official-stockfish/Stockfish/tree/$SF_TAG)
+SF_TAG=sf_19
+SF_SO=app/src/main/jniLibs/arm64-v8a/libstockfish.so
+if [ ! -s "$SF_SO" ]; then
+  mkdir -p "$(dirname "$SF_SO")"; TMP=$(mktemp -d)
+  curl -sSL -o "$TMP/sf.tar.gz" "https://github.com/official-stockfish/Stockfish/releases/download/$SF_TAG/stockfish-android-arm64-universal.tar.gz"
+  tar -xzf "$TMP/sf.tar.gz" -C "$TMP" stockfish/stockfish-android-arm64-universal
+  mv "$TMP/stockfish/stockfish-android-arm64-universal" "$SF_SO"; rm -rf "$TMP"
+fi
 export JAVA_HOME="$(ls -d "$PWD"/_toolchain/jdk/jdk-*)"; export PATH="$JAVA_HOME/bin:$PATH"
 ./_toolchain/gradle-8.7/bin/gradle assembleRelease -PnoKey --no-daemon -q
 APK="MobileAssistant-v$VERSION.apk"

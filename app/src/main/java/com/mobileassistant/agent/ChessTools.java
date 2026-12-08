@@ -14,9 +14,80 @@ import java.util.regex.Pattern;
 
 /**
  * Chess analysis: Lichess puzzles (by id or URL) and any FEN position.
- * Top moves come from the Lichess cloud evaluation (multi-PV), with Stockfish Online as fallback.
+ * Top moves come from Stockfish 19 at full strength running ON the phone (bundled as libstockfish.so);
+ * if it cannot run (e.g. a non-arm64 phone), from the Lichess cloud evaluation with Stockfish Online as fallback.
  */
 public final class ChessTools {
+
+    private static volatile String engineDir;
+
+    /** Called once with the app context so the bundled engine can be found. */
+    public static void init(android.content.Context c) { engineDir = c.getApplicationInfo().nativeLibraryDir; }
+
+    /** One principal variation reported by the engine. Scores are from White's point of view. */
+    static final class Pv {
+        int depth; Integer cp, mate; String[] moves;
+    }
+
+    /**
+     * Runs the bundled Stockfish (full strength, no Elo limit) on the position for 'seconds', with MultiPV=top,
+     * using all CPU cores. Returns the lines of the deepest fully searched iteration, or null if the engine can't run.
+     */
+    static List<Pv> stockfish(String fen, int top, int seconds, int[] depthOut) {
+        if (engineDir == null) return null;
+        java.io.File exe = new java.io.File(engineDir, "libstockfish.so");
+        if (!exe.exists()) return null;
+        Process p = null;
+        try {
+            p = new ProcessBuilder(exe.getAbsolutePath()).redirectErrorStream(true).start();
+            java.io.BufferedReader in = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream()));
+            java.io.Writer w = new java.io.OutputStreamWriter(p.getOutputStream());
+            int threads = Math.max(1, Runtime.getRuntime().availableProcessors());
+            w.write("uci\nsetoption name Threads value " + threads + "\nsetoption name Hash value 256\n"
+                    + "setoption name MultiPV value " + top + "\nisready\n");
+            w.flush();
+            long deadline = System.currentTimeMillis() + 20000;
+            String l;
+            while ((l = in.readLine()) != null && !l.startsWith("readyok"))
+                if (System.currentTimeMillis() > deadline) return null;
+            if (l == null) return null;
+            boolean whiteToMove = new Board(fen).whiteToMove;
+            w.write("ucinewgame\nposition fen " + fen + "\ngo movetime " + (seconds * 1000L) + "\n");
+            w.flush();
+            java.util.Map<Integer, Pv> cur = new java.util.TreeMap<>();
+            List<Pv> done = null;
+            int curDepth = 0, doneDepth = 0;
+            Pattern info = Pattern.compile("\\bdepth (\\d+).*?\\bmultipv (\\d+).*?\\bscore (cp|mate) (-?\\d+)(?: (?:lower|upper)bound)?.*?\\bpv (.+)$");
+            while ((l = in.readLine()) != null) {
+                if (l.startsWith("bestmove")) break;
+                if (!l.startsWith("info") || l.contains("upperbound") || l.contains("lowerbound")) continue;
+                Matcher m = info.matcher(l);
+                if (!m.find()) continue;
+                int d = Integer.parseInt(m.group(1)), k = Integer.parseInt(m.group(2));
+                if (d > curDepth) {
+                    // A new iteration began: the previous one is complete if it had all its lines.
+                    if (cur.size() >= Math.min(top, 1) && curDepth > 0) { done = new ArrayList<>(cur.values()); doneDepth = curDepth; }
+                    cur.clear();
+                    curDepth = d;
+                }
+                Pv pv = new Pv();
+                pv.depth = d;
+                int v = Integer.parseInt(m.group(4));
+                if (!whiteToMove) v = -v;
+                if (m.group(3).equals("cp")) pv.cp = v; else pv.mate = v;
+                pv.moves = m.group(5).trim().split(" ");
+                cur.put(k, pv);
+            }
+            // The last iteration counts if it produced at least as many lines as the previous complete one.
+            if (!cur.isEmpty() && (done == null || cur.size() >= done.size())) { done = new ArrayList<>(cur.values()); doneDepth = curDepth; }
+            if (depthOut != null) depthOut[0] = doneDepth;
+            return done;
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (p != null) p.destroy();
+        }
+    }
 
     /** Minimal board able to apply UCI moves (castling, en passant, promotion) and print SAN-like moves. */
     static final class Board {
@@ -203,7 +274,13 @@ public final class ChessTools {
                     + "4) Last line, exactly: FEN: <piece placement> <w or b>";
 
     public static String analyze(String puzzle, String fen, int movesPlayed, int top) throws Exception {
+        return analyze(puzzle, fen, movesPlayed, top, 0);
+    }
+
+    /** seconds: engine thinking time on the phone (default 12, 3..60). */
+    public static String analyze(String puzzle, String fen, int movesPlayed, int top, int seconds) throws Exception {
         top = Math.max(1, Math.min(top <= 0 ? 4 : top, 5));
+        seconds = seconds <= 0 ? 12 : Math.max(3, Math.min(60, seconds));
         StringBuilder out = new StringBuilder();
         String[] solution = new String[0];
         if (puzzle != null && !puzzle.trim().isEmpty()) {
@@ -232,18 +309,29 @@ public final class ChessTools {
         out.append("\nMejores jugadas (").append(b.whiteToMove ? "blancas" : "negras").append(" mueven):\n");
         List<String> lines = new ArrayList<>();
         String source = "";
-        try {
+        int[] depth = new int[1];
+        List<Pv> local = stockfish(pos, top, seconds, depth);
+        if (local != null && !local.isEmpty()) {
+            for (Pv pv : local) {
+                String sc = pv.mate != null ? "mate en " + Math.abs(pv.mate) + (pv.mate > 0 ? " (blancas)" : " (negras)")
+                        : String.format(Locale.US, "%+.2f", pv.cp / 100.0);
+                lines.add(b.san(pv.moves[0]) + " (" + pv.moves[0] + ")  [" + sc + "]  línea: " + b.line(pv.moves, 10));
+            }
+            source = "Stockfish 19 a máxima fuerza en el teléfono (sin límite de Elo), profundidad " + depth[0]
+                    + ", " + seconds + " s, " + Runtime.getRuntime().availableProcessors() + " hilos";
+        }
+        if (lines.isEmpty()) try {
             JSONObject e = new JSONObject(get("https://lichess.org/api/cloud-eval?multiPv=" + top + "&fen="
                     + URLEncoder.encode(pos, "UTF-8")));
             JSONArray pvs = e.getJSONArray("pvs");
             for (int i = 0; i < pvs.length(); i++) {
                 JSONObject pv = pvs.getJSONObject(i);
                 String[] mv = pv.getString("moves").split(" ");
-                lines.add(b.san(mv[0]) + "  [" + score(pv, b.whiteToMove) + "]  línea: " + b.line(mv, 8));
+                lines.add(b.san(mv[0]) + " (" + mv[0] + ")  [" + score(pv, b.whiteToMove) + "]  línea: " + b.line(mv, 8));
             }
-            source = "Lichess cloud eval, profundidad " + e.optInt("depth");
+            source = "Lichess cloud eval, profundidad " + e.optInt("depth") + " (motor local no disponible)";
         } catch (Exception ignored) {}
-        if (lines.size() < top) {
+        if (lines.isEmpty()) {
             try {
                 JSONObject s = new JSONObject(get("https://stockfish.online/api/s/v2.php?depth=15&fen=" + URLEncoder.encode(pos, "UTF-8")));
                 if (s.optBoolean("success")) {
@@ -267,7 +355,8 @@ public final class ChessTools {
         if (lines.isEmpty()) return out + "No se pudo obtener evaluación del motor para " + pos;
         for (int i = 0; i < lines.size(); i++) out.append(i + 1).append(". ").append(lines.get(i)).append('\n');
         if (lines.size() < top) out.append("(Solo hay ").append(lines.size()).append(" líneas disponibles en la evaluación.)\n");
-        out.append("Fuente: ").append(source).append(". Evaluación desde el punto de vista de las blancas (+ = ventaja blanca).");
+        out.append("Fuente: ").append(source).append(". Evaluación desde el punto de vista de las blancas (+ = ventaja blanca). "
+                + "Entre paréntesis, la jugada en notación UCI (casilla origen→destino) por si la abreviatura es ambigua.");
         return out.toString();
     }
 
