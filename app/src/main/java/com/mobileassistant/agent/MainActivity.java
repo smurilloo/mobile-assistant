@@ -135,18 +135,50 @@ public class MainActivity extends Activity implements Tools.Confirmer {
         String[] items = new String[all.size()];
         for (int i = 0; i < all.size(); i++) {
             SessionStore.Session s = all.get(i);
+            String last = s.lastUserMessage();
+            if (last.length() > 70) last = last.substring(0, 70) + "…";
             items[i] = (s.id.equals(session.id) ? "● " : "") + s.title + "\n   " + df.format(new java.util.Date(s.updated))
-                    + " · " + s.userTurns() + " mensajes";
+                    + " · " + s.userTurns() + " mensajes" + (last.isEmpty() || last.equals(s.title) ? "" : "\n   Último: " + last);
         }
         new AlertDialog.Builder(this)
-                .setTitle("Sesiones guardadas (" + all.size() + ")")
+                .setTitle("Historial de sesiones (" + all.size() + " de máx. " + SessionStore.MAX_SESSIONS + ")")
                 .setItems(items, (d, w) -> {
                     SessionStore.Session s = store.load(all.get(w).id);
-                    if (s != null) openSession(s);
+                    if (s != null) showSessionHistory(s);
                 })
                 .setPositiveButton("Nueva sesión", (d, w) -> newSession())
                 .setNeutralButton("Borrar…", (d, w) -> showDeleteSessions())
                 .setNegativeButton("Cerrar", null)
+                .show();
+    }
+
+    /** Read-only transcript of a session, with options to continue it or delete it. */
+    private void showSessionHistory(SessionStore.Session s) {
+        TextView tv = new TextView(this);
+        tv.setText(s.transcript());
+        tv.setTextIsSelectable(true);
+        tv.setTextSize(14);
+        tv.setPadding(dp(20), dp(12), dp(20), dp(12));
+        ScrollView sv = new ScrollView(this);
+        sv.addView(tv);
+        new AlertDialog.Builder(this)
+                .setTitle(s.title)
+                .setView(sv)
+                .setPositiveButton("Continuar esta sesión", (d, w) -> openSession(s))
+                .setNeutralButton("Borrar", (d, w) -> new AlertDialog.Builder(this)
+                        .setTitle("¿Borrar esta sesión?")
+                        .setMessage(s.title + "\n\nSe borrará su historial y memoria.")
+                        .setPositiveButton("Borrar", (d2, w2) -> {
+                            store.delete(s.id);
+                            if (s.id.equals(session.id)) {
+                                java.util.List<SessionStore.Session> rest = store.list();
+                                openSession(rest.isEmpty() ? store.create() : rest.get(0));
+                            }
+                            Toast.makeText(this, "Sesión borrada", Toast.LENGTH_SHORT).show();
+                            showSessions();
+                        })
+                        .setNegativeButton("Cancelar", null).show())
+                .setNegativeButton("Volver", (d, w) -> showSessions())
                 .show();
     }
 
@@ -469,7 +501,7 @@ public class MainActivity extends Activity implements Tools.Confirmer {
     @Override
     public boolean onCreateOptionsMenu(Menu menu) {
         menu.add(0, 1, 0, "Nueva sesión");
-        menu.add(0, 6, 0, "Sesiones guardadas…");
+        menu.add(0, 6, 0, "Historial").setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS | MenuItem.SHOW_AS_ACTION_WITH_TEXT);
         menu.add(0, 7, 0, "Borrar sesiones (todas o últimas N)…");
         menu.add(0, 8, 0, "Configuración necesaria (checklist)");
         menu.add(0, 2, 0, "Ajustes / proveedor LLM");

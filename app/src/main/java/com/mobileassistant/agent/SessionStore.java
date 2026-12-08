@@ -24,6 +24,36 @@ public final class SessionStore {
         public JSONArray messages = new JSONArray();  // conversation sent to the LLM
         public JSONArray display = new JSONArray();   // bubbles: {k: kind, h: header, t: text}
 
+        /** Readable transcript of the session for the history viewer. */
+        public String transcript() {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < display.length(); i++) {
+                JSONObject d = display.optJSONObject(i);
+                if (d == null) continue;
+                String k = d.optString("k"), t = d.optString("t");
+                switch (k) {
+                    case "user": sb.append("🧑 Tú:\n").append(t).append("\n\n"); break;
+                    case "assistant": sb.append("🤖 Asistente:\n").append(t).append("\n\n"); break;
+                    case "tool":
+                        String h = d.optString("h");
+                        if (h.startsWith("▶")) sb.append("   🔧 ").append(h.substring(1).trim()).append('\n');
+                        break;
+                    case "error": sb.append("⚠ ").append(t).append("\n\n"); break;
+                    default: sb.append("ℹ ").append(t).append("\n\n");
+                }
+            }
+            return sb.length() == 0 ? "(sesión vacía)" : sb.toString().trim();
+        }
+
+        /** Last thing the user asked, for the list preview. */
+        public String lastUserMessage() {
+            for (int i = display.length() - 1; i >= 0; i--) {
+                JSONObject d = display.optJSONObject(i);
+                if (d != null && "user".equals(d.optString("k"))) return d.optString("t");
+            }
+            return "";
+        }
+
         public int userTurns() {
             int n = 0;
             for (int i = 0; i < display.length(); i++)
@@ -43,12 +73,26 @@ public final class SessionStore {
 
     private File file(String id) { return new File(dir, id + ".json"); }
 
+    /** Maximum number of sessions kept; older ones are deleted automatically. */
+    public static final int MAX_SESSIONS = 20;
+
     public Session create() {
         Session s = new Session();
         s.created = s.updated = System.currentTimeMillis();
         s.id = "s" + s.created;
         setCurrent(s.id);
+        prune(s.id);
         return s;
+    }
+
+    /** Keeps only the MAX_SESSIONS most recently used sessions (never deletes keepId). */
+    public void prune(String keepId) {
+        List<Session> all = list();
+        int kept = keepId != null && !file(keepId).exists() ? 1 : 0; // a new, not yet saved session counts too
+        for (Session s : all) {
+            if (s.id.equals(keepId) || kept < MAX_SESSIONS) { kept++; continue; }
+            file(s.id).delete();
+        }
     }
 
     public void save(Session s) {
@@ -62,7 +106,9 @@ public final class SessionStore {
                 os.write(j.toString().getBytes(StandardCharsets.UTF_8));
             }
             File dst = file(s.id);
+            boolean isNew = !dst.exists();
             if (!tmp.renameTo(dst)) { dst.delete(); tmp.renameTo(dst); }
+            if (isNew) prune(s.id);
         } catch (Exception ignored) {}
     }
 
