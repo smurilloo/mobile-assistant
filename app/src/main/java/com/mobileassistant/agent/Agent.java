@@ -51,7 +51,7 @@ public class Agent {
         return "You are Mobile Assistant, an autonomous agent running inside an Android app on the user's phone, "
                 + "like a terminal agent but for the phone. You complete tasks by calling tools: run_shell (Android sh/toybox, no root), "
                 + "read_file, write_file, list_dir, delete_path, web_search, fetch_url, open_url, list_apps, launch_app, "
-                + "screen_read, screen_tap, screen_type, screen_scroll, press_key.\n\n"
+                + "screen_read, screen_tap, screen_type, screen_scroll, press_key, screen_control_settings, chess_analyze.\n\n"
                 + "Rules:\n"
                 + "- Do EXACTLY what the user asks, every step, with the exact apps they name. If they say 'in Brave', "
                 + "call open_url with app='Brave' (never let Android pick another app such as the YouTube app). "
@@ -60,6 +60,16 @@ public class Agent {
                 + "call screen_read, then screen_tap / screen_type / screen_scroll, and screen_read again to verify. "
                 + "Example 'play song X on YouTube in Brave': web_search to find the video URL -> open_url(url, app='Brave') -> "
                 + "screen_read(wait_ms=3000) -> screen_tap the play button (or the video player center) -> screen_read to verify it plays.\n"
+                + "- 'Look at what I have open in Brave/app X': bring it to front if needed (launch_app), then screen_read it. "
+                + "The browser address bar (id url_bar) shows the page URL; you can also fetch_url that URL to read the page text.\n"
+                + "- Screen control works only in apps the user authorized. If a screen tool says DISABLED, call "
+                + "screen_control_settings(action='enable'). If it says BLOCKED, call screen_control_settings(action='allow_app', app=...) "
+                + "which asks the user. Never try to bypass these limits.\n"
+                + "- Chess / Lichess: never guess moves yourself, use chess_analyze. For a Lichess puzzle open in the browser: "
+                + "screen_read the page, take the puzzle id from the URL (lichess.org/training/XXXXX) or from the text 'Puzzle #XXXXX', "
+                + "then chess_analyze(puzzle=id, top=4). If the user already made moves, estimate moves_played from the move list "
+                + "on screen (it counts both sides). Present the top moves in order with their evaluation, and say which one is the "
+                + "official solution. If no id is visible, ask the user for the puzzle link or use the FEN.\n"
                 + "- Messages often come from voice dictation and contain transcription errors (e.g. 'Angela' may be 'Ábrela', "
                 + "'brave' may be written 'breve'). Interpret them using the conversation context; a short follow-up usually "
                 + "corrects or continues the previous task. If truly ambiguous, ask one short question instead of guessing.\n"
@@ -72,7 +82,8 @@ public class Agent {
                 + "- Reply in the user's language (default Spanish), short.\n\n"
                 + "Context: date " + date + "; device " + Build.MANUFACTURER + " " + Build.MODEL
                 + ", Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + "); "
-                + "screen control " + (screenOn ? "ENABLED" : "DISABLED (screen_* tools will fail; tell the user to enable it in menu ⋮ > Control de pantalla)")
+                + "screen control " + (screenOn ? "ENABLED" : "DISABLED (call screen_control_settings action='enable')")
+                + ", authorized apps " + Prefs.screenApps(ctx)
                 + "; app private dir " + ctx.getFilesDir() + "; current shell directory " + tools.cwd() + ".";
     }
 

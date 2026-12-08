@@ -39,6 +39,20 @@ public class ScreenTools {
         this.confirmer = confirmer;
     }
 
+    /** Returns an error if the app owning this window is not in the user's allow-list, else null. */
+    private String guard(CharSequence pkgCs) {
+        String pkg = pkgCs == null ? null : pkgCs.toString();
+        if (pkg == null || Prefs.screenAppAllowed(ctx, pkg)) return null;
+        String label = pkg;
+        try {
+            android.content.pm.PackageManager pm = ctx.getPackageManager();
+            label = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)) + " (" + pkg + ")";
+        } catch (Exception ignored) {}
+        return "BLOCKED: the app in front, " + label + ", is not authorized for screen control. "
+                + "Allowed: " + Prefs.screenApps(ctx) + ". If the task needs it, call screen_control_settings "
+                + "with action='allow_app' and app='" + pkg + "' (the user will be asked to approve).";
+    }
+
     private static String label(AccessibilityNodeInfo n) {
         StringBuilder sb = new StringBuilder();
         if (n.getText() != null && n.getText().length() > 0) sb.append(n.getText());
@@ -68,6 +82,8 @@ public class ScreenTools {
         if (waitMs > 0) Thread.sleep(Math.min(waitMs, 10000));
         AccessibilityNodeInfo root = s.getRootInActiveWindow();
         if (root == null) return "ERROR: could not read the screen (no active window). Try again after a short wait.";
+        String blocked = guard(root.getPackageName());
+        if (blocked != null) return blocked;
         lastNodes.clear();
         DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
         StringBuilder sb = new StringBuilder("App in foreground: ").append(root.getPackageName())
@@ -183,14 +199,21 @@ public class ScreenTools {
             if (index >= lastNodes.size()) return "ERROR: index " + index + " not in the last screen_read (call screen_read again)";
             node = lastNodes.get(index);
             node.refresh();
+            String blocked = guard(node.getPackageName());
+            if (blocked != null) return blocked;
         } else if (text != null && !text.isEmpty()) {
             AccessibilityNodeInfo root = s.getRootInActiveWindow();
             if (root == null) return "ERROR: no active window";
+            String blocked = guard(root.getPackageName());
+            if (blocked != null) return blocked;
             node = findByText(root, text);
             if (node == null) return "ERROR: no element with text '" + text + "' on screen (use screen_read)";
         } else if (x >= 0 && y >= 0) {
             AccessibilityNodeInfo root = s.getRootInActiveWindow();
-            AccessibilityNodeInfo under = root == null ? null : nodeAt(root, x, y);
+            if (root == null) return "ERROR: no active window";
+            String blocked = guard(root.getPackageName());
+            if (blocked != null) return blocked;
+            AccessibilityNodeInfo under = nodeAt(root, x, y);
             String what = under == null ? "" : deepLabel(under);
             if (!approveIfRisky(what)) return "DENIED by the user.";
             boolean ok = gestureTap(x, y);
@@ -216,6 +239,8 @@ public class ScreenTools {
         if (s == null) return NOT_ENABLED;
         AccessibilityNodeInfo root = s.getRootInActiveWindow();
         if (root == null) return "ERROR: no active window";
+        String blocked = guard(root.getPackageName());
+        if (blocked != null) return blocked;
         AccessibilityNodeInfo field = null;
         if (target != null && !target.isEmpty()) {
             String q = target.toLowerCase(Locale.ROOT);
@@ -248,7 +273,11 @@ public class ScreenTools {
     }
 
     public String swipe(String scroll) throws Exception {
-        if (ScreenService.get() == null) return NOT_ENABLED;
+        ScreenService svc = ScreenService.get();
+        if (svc == null) return NOT_ENABLED;
+        AccessibilityNodeInfo root = svc.getRootInActiveWindow();
+        String blocked = root == null ? null : guard(root.getPackageName());
+        if (blocked != null) return blocked;
         DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
         int w = dm.widthPixels, h = dm.heightPixels;
         int x1 = w / 2, y1 = h / 2, x2 = x1, y2 = y1;

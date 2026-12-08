@@ -1,0 +1,238 @@
+package com.mobileassistant.agent;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Chess analysis: Lichess puzzles (by id or URL) and any FEN position.
+ * Top moves come from the Lichess cloud evaluation (multi-PV), with Stockfish Online as fallback.
+ */
+public final class ChessTools {
+
+    /** Minimal board able to apply UCI moves (castling, en passant, promotion) and print SAN-like moves. */
+    static final class Board {
+        final char[] sq = new char[64]; // index = rank*8 + file, rank 0 = "1"
+        boolean whiteToMove;
+        String castling = "-", ep = "-";
+        int halfmove, fullmove = 1;
+
+        Board(String fen) {
+            String[] p = fen.trim().split("\\s+");
+            int r = 7, f = 0;
+            for (char c : p[0].toCharArray()) {
+                if (c == '/') { r--; f = 0; }
+                else if (Character.isDigit(c)) { for (int i = 0; i < c - '0'; i++) sq[r * 8 + f++] = '.'; }
+                else sq[r * 8 + f++] = c;
+            }
+            whiteToMove = p.length < 2 || p[1].equals("w");
+            if (p.length > 2) castling = p[2];
+            if (p.length > 3) ep = p[3];
+            if (p.length > 4) halfmove = Integer.parseInt(p[4]);
+            if (p.length > 5) fullmove = Integer.parseInt(p[5]);
+        }
+
+        static int idx(String s) { return (s.charAt(1) - '1') * 8 + (s.charAt(0) - 'a'); }
+        static String name(int i) { return "" + (char) ('a' + i % 8) + (char) ('1' + i / 8); }
+
+        String fen() {
+            StringBuilder sb = new StringBuilder();
+            for (int r = 7; r >= 0; r--) {
+                int empty = 0;
+                for (int f = 0; f < 8; f++) {
+                    char c = sq[r * 8 + f];
+                    if (c == '.') empty++;
+                    else { if (empty > 0) { sb.append(empty); empty = 0; } sb.append(c); }
+                }
+                if (empty > 0) sb.append(empty);
+                if (r > 0) sb.append('/');
+            }
+            return sb + " " + (whiteToMove ? "w" : "b") + " " + (castling.isEmpty() ? "-" : castling) + " " + ep
+                    + " " + halfmove + " " + fullmove;
+        }
+
+        /** Converts a UCI move to approximate SAN (no check marks / disambiguation) for this position. */
+        String san(String uci) {
+            int from = idx(uci.substring(0, 2)), to = idx(uci.substring(2, 4));
+            char pc = sq[from];
+            char up = Character.toUpperCase(pc);
+            if (up == 'K' && Math.abs(from % 8 - to % 8) >= 2 || up == 'K' && Character.toUpperCase(sq[to]) == 'R'
+                    && Character.isUpperCase(sq[to]) == Character.isUpperCase(pc)) {
+                return to % 8 > from % 8 ? "O-O" : "O-O-O";
+            }
+            boolean capture = sq[to] != '.' || (up == 'P' && from % 8 != to % 8);
+            StringBuilder s = new StringBuilder();
+            if (up == 'P') { if (capture) s.append((char) ('a' + from % 8)); }
+            else s.append(up);
+            if (capture) s.append('x');
+            s.append(name(to));
+            if (uci.length() > 4) s.append('=').append(Character.toUpperCase(uci.charAt(4)));
+            return s.toString();
+        }
+
+        void apply(String uci) {
+            int from = idx(uci.substring(0, 2)), to = idx(uci.substring(2, 4));
+            char pc = sq[from];
+            char up = Character.toUpperCase(pc);
+            boolean white = Character.isUpperCase(pc);
+            boolean capture = sq[to] != '.';
+            // Castling: king moves two files, or "king takes own rook" (Lichess cloud notation e1h1).
+            if (up == 'K' && (Math.abs(from % 8 - to % 8) >= 2
+                    || (sq[to] != '.' && Character.toUpperCase(sq[to]) == 'R' && Character.isUpperCase(sq[to]) == white))) {
+                int rank = from / 8;
+                boolean kingSide = to % 8 > from % 8;
+                int rookFrom = kingSide ? rank * 8 + 7 : rank * 8;
+                for (int f = kingSide ? from % 8 + 1 : 0; f < (kingSide ? 8 : from % 8); f++) {
+                    char c = sq[rank * 8 + f];
+                    if (Character.toUpperCase(c) == 'R' && Character.isUpperCase(c) == white) { rookFrom = rank * 8 + f; if (kingSide) break; }
+                }
+                sq[from] = '.';
+                sq[rookFrom] = '.';
+                sq[rank * 8 + (kingSide ? 6 : 2)] = pc;
+                sq[rank * 8 + (kingSide ? 5 : 3)] = white ? 'R' : 'r';
+                capture = false;
+            } else {
+                if (up == 'P' && from % 8 != to % 8 && sq[to] == '.') { // en passant
+                    sq[(from / 8) * 8 + to % 8] = '.';
+                    capture = true;
+                }
+                sq[to] = uci.length() > 4 ? (white ? Character.toUpperCase(uci.charAt(4)) : Character.toLowerCase(uci.charAt(4))) : pc;
+                sq[from] = '.';
+            }
+            ep = (up == 'P' && Math.abs(to - from) == 16) ? name((from + to) / 2) : "-";
+            if (up == 'K') castling = castling.replaceAll(white ? "[KQ]" : "[kq]", "");
+            if (from == 0 || to == 0) castling = castling.replace("Q", "");
+            if (from == 7 || to == 7) castling = castling.replace("K", "");
+            if (from == 56 || to == 56) castling = castling.replace("q", "");
+            if (from == 63 || to == 63) castling = castling.replace("k", "");
+            if (castling.isEmpty()) castling = "-";
+            halfmove = (up == 'P' || capture) ? 0 : halfmove + 1;
+            if (!whiteToMove) fullmove++;
+            whiteToMove = !whiteToMove;
+        }
+
+        /** SAN line with move numbers, e.g. "23. Rxa8 Rxa8 24. Re8+". */
+        String line(String[] ucis, int max) {
+            Board b = new Board(fen());
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < ucis.length && i < max; i++) {
+                if (b.whiteToMove) sb.append(b.fullmove).append(". ");
+                else if (i == 0) sb.append(b.fullmove).append("... ");
+                sb.append(b.san(ucis[i])).append(' ');
+                b.apply(ucis[i]);
+            }
+            return sb.toString().trim();
+        }
+    }
+
+    private static String get(String url) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(15000);
+        c.setReadTimeout(30000);
+        c.setRequestProperty("Accept", "application/json");
+        c.setRequestProperty("User-Agent", "MobileAssistant");
+        try {
+            int code = c.getResponseCode();
+            String body = LlmClient.readAll(code >= 400 ? c.getErrorStream() : c.getInputStream());
+            if (code >= 400) throw new Exception("HTTP " + code);
+            return body;
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    /** Extracts a Lichess puzzle id from an id, a URL (lichess.org/training/XXXXX) or "Puzzle #XXXXX". */
+    static String puzzleId(String s) {
+        if (s == null) return null;
+        s = s.trim();
+        if (s.equalsIgnoreCase("daily")) return "daily";
+        Matcher m = Pattern.compile("training/(?:[a-zA-Z]+/)?([A-Za-z0-9]{5})(?![A-Za-z0-9])").matcher(s);
+        if (m.find()) return m.group(1);
+        m = Pattern.compile("(?:^|puzzle\\s*#|#)([A-Za-z0-9]{5})$", Pattern.CASE_INSENSITIVE).matcher(s);
+        return m.find() ? m.group(1) : null;
+    }
+
+    public static String analyze(String puzzle, String fen, int movesPlayed, int top) throws Exception {
+        top = Math.max(1, Math.min(top <= 0 ? 4 : top, 5));
+        StringBuilder out = new StringBuilder();
+        String[] solution = new String[0];
+        if (puzzle != null && !puzzle.trim().isEmpty()) {
+            String id = puzzleId(puzzle);
+            if (id == null) return "ERROR: no Lichess puzzle id found in '" + puzzle + "'. Give the 5-character id, the URL or 'daily'.";
+            JSONObject j = new JSONObject(get("https://lichess.org/api/puzzle/" + id));
+            JSONObject p = j.getJSONObject("puzzle");
+            fen = p.getString("fen");
+            JSONArray sol = p.getJSONArray("solution");
+            solution = new String[sol.length()];
+            for (int i = 0; i < sol.length(); i++) solution[i] = sol.getString(i);
+            Board start = new Board(fen);
+            out.append("Lichess puzzle ").append(p.getString("id")).append(" (rating ").append(p.optInt("rating"))
+                    .append(", temas: ").append(p.optJSONArray("themes")).append(")\n")
+                    .append("Juegan ").append(start.whiteToMove ? "BLANCAS" : "NEGRAS").append(". FEN inicial: ").append(fen).append('\n')
+                    .append("Solución oficial: ").append(start.line(solution, 20)).append("\n");
+        }
+        if (fen == null || fen.trim().isEmpty()) return "ERROR: give a Lichess puzzle (id/URL/'daily') or a FEN.";
+        Board b = new Board(fen);
+        if (movesPlayed > 0 && solution.length > 0) {
+            for (int i = 0; i < movesPlayed && i < solution.length; i++) b.apply(solution[i]);
+            out.append("Posición tras ").append(Math.min(movesPlayed, solution.length)).append(" jugadas de la solución: ")
+                    .append(b.fen()).append('\n');
+        }
+        String pos = b.fen();
+        out.append("\nMejores jugadas (").append(b.whiteToMove ? "blancas" : "negras").append(" mueven):\n");
+        List<String> lines = new ArrayList<>();
+        String source = "";
+        try {
+            JSONObject e = new JSONObject(get("https://lichess.org/api/cloud-eval?multiPv=" + top + "&fen="
+                    + URLEncoder.encode(pos, "UTF-8")));
+            JSONArray pvs = e.getJSONArray("pvs");
+            for (int i = 0; i < pvs.length(); i++) {
+                JSONObject pv = pvs.getJSONObject(i);
+                String[] mv = pv.getString("moves").split(" ");
+                lines.add(b.san(mv[0]) + "  [" + score(pv, b.whiteToMove) + "]  línea: " + b.line(mv, 8));
+            }
+            source = "Lichess cloud eval, profundidad " + e.optInt("depth");
+        } catch (Exception ignored) {}
+        if (lines.size() < top) {
+            try {
+                JSONObject s = new JSONObject(get("https://stockfish.online/api/s/v2.php?depth=15&fen=" + URLEncoder.encode(pos, "UTF-8")));
+                if (s.optBoolean("success")) {
+                    String[] mv = s.optString("continuation").split(" ");
+                    String first = b.san(mv[0]);
+                    boolean dup = false;
+                    for (String l : lines) if (l.startsWith(first + " ")) dup = true;
+                    if (!dup) {
+                        String sc = s.isNull("mate") ? String.format(Locale.US, "%+.2f", s.optDouble("evaluation"))
+                                : "mate en " + s.optInt("mate");
+                        lines.add(first + "  [" + sc + "]  línea: " + b.line(mv, 8));
+                    }
+                    source += (source.isEmpty() ? "" : " + ") + "Stockfish Online (profundidad 15)";
+                }
+            } catch (Exception ignored) {}
+        }
+        if (lines.isEmpty() && solution.length > movesPlayed) {
+            lines.add(b.san(solution[movesPlayed]) + "  [jugada de la solución oficial]");
+            source = "solución oficial del puzzle (motor no disponible)";
+        }
+        if (lines.isEmpty()) return out + "No se pudo obtener evaluación del motor para " + pos;
+        for (int i = 0; i < lines.size(); i++) out.append(i + 1).append(". ").append(lines.get(i)).append('\n');
+        if (lines.size() < top) out.append("(Solo hay ").append(lines.size()).append(" líneas disponibles en la evaluación.)\n");
+        out.append("Fuente: ").append(source).append(". Evaluación desde el punto de vista de las blancas (+ = ventaja blanca).");
+        return out.toString();
+    }
+
+    private static String score(JSONObject pv, boolean whiteToMove) {
+        if (pv.has("mate")) return "mate en " + pv.optInt("mate");
+        return String.format(Locale.US, "%+.2f", pv.optInt("cp") / 100.0);
+    }
+
+    private ChessTools() {}
+}

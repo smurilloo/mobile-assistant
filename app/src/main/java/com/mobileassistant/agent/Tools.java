@@ -163,6 +163,23 @@ public class Tools {
                     new JSONObject().put("direction", prop("string", "down (see content below), up, left or right")), "direction"));
             a.put(fn("press_key", "Press a system key: back, home, recents, notifications, quick_settings, lock_screen, screenshot.",
                     new JSONObject().put("key", prop("string", "Key name")), "key"));
+            a.put(fn("screen_control_settings",
+                    "Check or change screen control. Actions: 'status' (is it enabled, which apps are authorized), "
+                            + "'enable' (turn the accessibility service on, or open the settings page and guide the user), "
+                            + "'allow_app' (authorize an app for screen control; the user must approve), 'disallow_app'.",
+                    new JSONObject()
+                            .put("action", prop("string", "status | enable | allow_app | disallow_app"))
+                            .put("app", prop("string", "App name or package for allow_app/disallow_app")),
+                    "action"));
+            a.put(fn("chess_analyze",
+                    "Analyze a chess position with an engine and return the best moves (multi-PV, with evaluation and lines). "
+                            + "Works with Lichess puzzles: pass the puzzle id (5 chars), its URL (lichess.org/training/XXXXX), "
+                            + "or 'daily'; it also returns the official solution. Or pass any FEN.",
+                    new JSONObject()
+                            .put("puzzle", prop("string", "Lichess puzzle id, URL, 'Puzzle #XXXXX' text, or 'daily'"))
+                            .put("fen", prop("string", "FEN of the position (if not a Lichess puzzle)"))
+                            .put("moves_played", prop("integer", "For puzzles: how many solution moves (both sides) were already played on the board (default 0)"))
+                            .put("top", prop("integer", "How many best moves to return (default 4, max 5)"))));
             return a;
         } catch (Exception e) {
             throw new RuntimeException(e);
@@ -188,6 +205,9 @@ public class Tools {
                 case "screen_type": return screen.type(args.getString("text"), args.optString("target", ""), args.optBoolean("submit", false));
                 case "screen_scroll": return screen.swipe(args.optString("direction", "down"));
                 case "press_key": return screen.key(args.getString("key"));
+                case "screen_control_settings": return screenSettings(args.getString("action"), args.optString("app", ""));
+                case "chess_analyze": return ChessTools.analyze(args.optString("puzzle", ""), args.optString("fen", ""),
+                        args.optInt("moves_played", 0), args.optInt("top", 4));
                 case "list_apps": return listApps(args.optString("filter", ""));
                 case "launch_app": return launchApp(args.getString("app"));
                 default: return "ERROR: unknown tool '" + name + "'";
@@ -554,6 +574,60 @@ public class Tools {
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         ctx.startActivity(launch);
         return "Launched " + appLabel(pkg) + " (" + pkg + ")";
+    }
+
+    // ------------------------------------------------------------------ screen control settings
+
+    private String screenStatus() {
+        StringBuilder sb = new StringBuilder("Screen control service: ")
+                .append(ScreenService.get() != null ? "ENABLED" : "DISABLED").append("\nAuthorized apps:\n");
+        for (String p : Prefs.screenApps(ctx)) sb.append("- ").append(appLabel(p)).append(" (").append(p).append(")\n");
+        sb.append("(Mobile Assistant itself is always allowed.)");
+        return sb.toString();
+    }
+
+    private String screenSettings(String action, String app) throws Exception {
+        switch (action.toLowerCase(Locale.ROOT)) {
+            case "status":
+                return screenStatus();
+            case "enable": {
+                if (ScreenService.get() != null) return "Already enabled.\n" + screenStatus();
+                if (ScreenService.enableWithSecureSettings(ctx)) {
+                    for (int i = 0; i < 20 && ScreenService.get() == null; i++) Thread.sleep(250);
+                    if (ScreenService.get() != null) return "Enabled screen control automatically.\n" + screenStatus();
+                }
+                Intent i = new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(i);
+                return "Android does not let apps turn on accessibility by themselves, so I opened Settings > Accessibility. "
+                        + "Tell the user, in their language: open 'Downloaded apps / Installed services' > "
+                        + "'Mobile Assistant: control de pantalla' > turn it on. If Android says 'Restricted setting', first go to "
+                        + "Settings > Apps > Mobile Assistant > ⋮ menu > 'Allow restricted settings'. Then ask them to repeat the request.";
+            }
+            case "allow_app": {
+                String pkg = resolvePackage(app);
+                if (pkg == null) return "ERROR: app not installed: " + app + " (use list_apps)";
+                java.util.Set<String> set = Prefs.screenApps(ctx);
+                if (set.contains(pkg)) return appLabel(pkg) + " is already authorized.\n" + screenStatus();
+                if (!confirmer.confirm("Autorizar control de pantalla",
+                        "¿Permitir que el asistente lea la pantalla y toque/escriba en:\n\n" + appLabel(pkg) + " (" + pkg + ")?\n\n"
+                                + "Puedes quitarla luego en Ajustes > Apps con control de pantalla.")) {
+                    return "DENIED: the user did not authorize " + appLabel(pkg) + ". Do not use screen tools on it.";
+                }
+                set.add(pkg);
+                Prefs.setScreenApps(ctx, set);
+                return "Authorized " + appLabel(pkg) + ".\n" + screenStatus();
+            }
+            case "disallow_app": {
+                String pkg = resolvePackage(app);
+                java.util.Set<String> set = Prefs.screenApps(ctx);
+                if (pkg == null || !set.remove(pkg)) return "Not in the authorized list: " + app;
+                Prefs.setScreenApps(ctx, set);
+                return "Removed " + appLabel(pkg) + ".\n" + screenStatus();
+            }
+            default:
+                return "ERROR: action must be status, enable, allow_app or disallow_app";
+        }
     }
 
     // ------------------------------------------------------------------ helpers

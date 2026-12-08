@@ -14,5 +14,5 @@ export JAVA_HOME="$(ls -d "$PWD"/_toolchain/jdk/jdk-*)"; export PATH="$JAVA_HOME
 APK="MobileAssistant-v$VERSION.apk"
 cp app/build/outputs/apk/release/app-release.apk "/tmp/$APK"
 if unzip -p "/tmp/$APK" classes*.dex | grep -aq "sk-or-v1"; then echo "ERROR: API key found in APK, aborting"; exit 1; fi
-git add -A && git commit -m "Release v$VERSION: $NOTES" && git push
+git add -A && git commit -m "Release v$VERSION: $NOTES" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" && git push
 gh release create "v$VERSION" "/tmp/$APK" --title "v$VERSION" --notes "$NOTES"

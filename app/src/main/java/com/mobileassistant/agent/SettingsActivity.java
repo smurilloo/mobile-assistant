@@ -109,6 +109,21 @@ public class SettingsActivity extends Activity {
         confirmAll.setChecked(Prefs.confirmAllShell(this));
         root.addView(confirmAll);
 
+        label(root, "Control de pantalla (leer/tocar/escribir en otras apps)");
+        Button apps = new Button(this);
+        apps.setAllCaps(false);
+        apps.setText("Apps autorizadas (" + Prefs.screenApps(this).size() + ")");
+        apps.setOnClickListener(v -> pickScreenApps(apps));
+        root.addView(apps);
+        Button a11y = new Button(this);
+        a11y.setAllCaps(false);
+        a11y.setText(ScreenService.get() != null ? "Servicio de control: ✅ activo" : "Servicio de control: ⛔ inactivo — activar");
+        a11y.setOnClickListener(v -> {
+            if (!ScreenService.enableWithSecureSettings(this) || ScreenService.get() == null)
+                startActivity(new android.content.Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS));
+        });
+        root.addView(a11y);
+
         label(root, "Máximo de pasos (herramientas) por tarea");
         stepsEt = field(root, "25");
         stepsEt.setInputType(InputType.TYPE_CLASS_NUMBER);
@@ -197,6 +212,36 @@ public class SettingsActivity extends Activity {
             runOnUiThread(() -> new AlertDialog.Builder(this).setTitle("Prueba").setMessage(r)
                     .setPositiveButton("OK", null).show());
         }).start();
+    }
+
+    /** Multi-choice list of launchable apps; checked ones are allowed for screen control. */
+    private void pickScreenApps(Button button) {
+        android.content.pm.PackageManager pm = getPackageManager();
+        android.content.Intent main = new android.content.Intent(android.content.Intent.ACTION_MAIN)
+                .addCategory(android.content.Intent.CATEGORY_LAUNCHER);
+        java.util.TreeMap<String, String> byLabel = new java.util.TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (android.content.pm.ResolveInfo ri : pm.queryIntentActivities(main, 0)) {
+            String pkg = ri.activityInfo.packageName;
+            if (pkg.equals(getPackageName())) continue;
+            byLabel.put(ri.loadLabel(pm) + "  ·  " + pkg, pkg);
+        }
+        java.util.Set<String> allowed = Prefs.screenApps(this);
+        // Keep authorized apps that are not launchable (rare) so they are not lost.
+        String[] labels = byLabel.keySet().toArray(new String[0]);
+        String[] pkgs = byLabel.values().toArray(new String[0]);
+        boolean[] checked = new boolean[pkgs.length];
+        for (int i = 0; i < pkgs.length; i++) checked[i] = allowed.contains(pkgs[i]);
+        new AlertDialog.Builder(this)
+                .setTitle("Apps donde el asistente puede leer y tocar la pantalla")
+                .setMultiChoiceItems(labels, checked, (d, which, isChecked) -> checked[which] = isChecked)
+                .setPositiveButton("Guardar", (d, w) -> {
+                    java.util.Set<String> set = Prefs.screenApps(this);
+                    for (int i = 0; i < pkgs.length; i++) { if (checked[i]) set.add(pkgs[i]); else set.remove(pkgs[i]); }
+                    Prefs.setScreenApps(this, set);
+                    button.setText("Apps autorizadas (" + set.size() + ")");
+                })
+                .setNegativeButton("Cancelar", null)
+                .show();
     }
 
     private void pickModel() {

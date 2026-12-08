@@ -58,6 +58,8 @@ public class MainActivity extends Activity implements Tools.Confirmer {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         Prefs.migrate(this);
+        // Re-enables screen control automatically (e.g. after an update) if WRITE_SECURE_SETTINGS was granted.
+        if (ScreenService.get() == null) ScreenService.enableWithSecureSettings(this);
         agent = new Agent(this, this);
         buildUi();
         addInfo("Hola 👋 Soy tu asistente. Puedo ejecutar comandos en el teléfono, manejar archivos, buscar en la web y abrir apps.\n"

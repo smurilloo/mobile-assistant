@@ -37,6 +37,20 @@ public final class Prefs {
     public static boolean confirmAllShell(Context c) { return sp(c).getBoolean("confirm_all_shell", false); }
     public static void setConfirmAllShell(Context c, boolean v) { sp(c).edit().putBoolean("confirm_all_shell", v).apply(); }
 
+    // ---- screen control allow-list (apps where the agent may read/tap/type) ----
+    public static final String[] DEFAULT_SCREEN_APPS = {"com.brave.browser"};
+
+    public static java.util.Set<String> screenApps(Context c) {
+        java.util.Set<String> def = new java.util.HashSet<>(java.util.Arrays.asList(DEFAULT_SCREEN_APPS));
+        return new java.util.HashSet<>(sp(c).getStringSet("screen_apps", def));
+    }
+    public static void setScreenApps(Context c, java.util.Set<String> apps) {
+        sp(c).edit().putStringSet("screen_apps", new java.util.HashSet<>(apps)).apply();
+    }
+    public static boolean screenAppAllowed(Context c, String pkg) {
+        return pkg != null && (pkg.equals(c.getPackageName()) || screenApps(c).contains(pkg));
+    }
+
     public static int maxSteps(Context c) { return sp(c).getInt("max_steps", 25); }
     public static void setMaxSteps(Context c, int v) { sp(c).edit().putInt("max_steps", v).apply(); }
 
