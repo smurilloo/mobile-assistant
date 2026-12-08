@@ -193,6 +193,25 @@ public class Tools {
                             .put("action", prop("string", "status | enable | allow_app | disallow_app"))
                             .put("app", prop("string", "App name or package for allow_app/disallow_app")),
                     "action"));
+            a.put(fn("sound_alerts",
+                    "Watch the phone's notifications and play a LOUD alarm through the speaker (even on silent) when something "
+                            + "happens, e.g. 'warn me with sound when a WhatsApp contact calls me'. Actions: 'add' (create a rule; "
+                            + "the user approves), 'list' (rules + whether notification access is granted), 'remove' (by id), "
+                            + "'pause'/'resume' (by id), 'test' (play the alarm a few seconds), 'stop' (stop a ringing alarm). "
+                            + "The alarm stops when the call notification goes away (answered/rejected), when the user unlocks "
+                            + "the phone or taps 'Detener', or after 'seconds'. Needs notification access: if missing, guide the user "
+                            + "with setup(action='open', item='notification_access').",
+                    new JSONObject()
+                            .put("action", prop("string", "add | list | remove | pause | resume | test | stop"))
+                            .put("app", prop("string", "For add: app to watch, name or package ('WhatsApp' = com.whatsapp, "
+                                    + "'phone' = normal phone calls, '*' = any app). Default WhatsApp."))
+                            .put("event", prop("string", "For add: call (incoming call ringing) | missed_call | message | any. Default call."))
+                            .put("contact", prop("string", "For add: only when this contact/name appears (as shown in the notification). Empty = anyone."))
+                            .put("keyword", prop("string", "For add: only when the notification text contains this word"))
+                            .put("seconds", prop("integer", "For add/test: max seconds the alarm sounds (default 30, max 300)"))
+                            .put("only_when_silent", prop("boolean", "For add: only alarm when the phone is on silent/vibrate/Do Not Disturb (default true)"))
+                            .put("id", prop("integer", "Rule id for remove/pause/resume")),
+                    "action"));
             a.put(fn("chess_analyze",
                     "Analyze a chess position with an engine and return the best moves (multi-PV, with evaluation and lines). "
                             + "puzzle='screen' (use this when the user has a puzzle/board open, e.g. Lichess in Brave): finds the "
@@ -246,6 +265,7 @@ public class Tools {
                         return chessFromScreen(args.optString("app", ""), args.optInt("moves_played", 0), args.optInt("top", 4));
                     return ChessTools.analyze(pz, fen, args.optInt("moves_played", 0), args.optInt("top", 4));
                 }
+                case "sound_alerts": return soundAlerts(args);
                 case "list_apps": return listApps(args.optString("filter", ""));
                 case "launch_app": return launchApp(args.getString("app"));
                 default: return "ERROR: unknown tool '" + name + "'";
@@ -728,6 +748,70 @@ public class Tools {
             }
             default:
                 return "ERROR: action must be status, enable, allow_app or disallow_app";
+        }
+    }
+
+    // ------------------------------------------------------------------ sound alerts
+
+    private String soundAlerts(JSONObject args) throws Exception {
+        String action = args.optString("action", "list").toLowerCase(Locale.ROOT).trim();
+        int id = args.optInt("id", -1);
+        switch (action) {
+            case "list":
+            case "status":
+                return Alerts.status(ctx);
+            case "add": {
+                String app = args.optString("app", "").trim();
+                String pkg;
+                String al = Alerts.norm(app);
+                if (app.isEmpty() || al.equals("whatsapp")) pkg = "com.whatsapp";
+                else if (app.equals("*") || al.equals("any") || al.equals("cualquiera")) pkg = "*";
+                else if (al.matches("phone|telefono|llamadas|dialer|marcador|calls")) pkg = Alerts.PHONE;
+                else if (al.contains("whatsapp business")) pkg = "com.whatsapp.w4b";
+                else pkg = resolvePackage(app);
+                if (pkg == null) return "ERROR: app not installed: " + app + " (use list_apps)";
+                if (pkg.startsWith("com.whatsapp") && !installed(pkg) && installed("com.whatsapp.w4b")) pkg = "com.whatsapp.w4b";
+                String event = args.optString("event", "call").toLowerCase(Locale.ROOT).trim();
+                if (!Arrays.asList(Alerts.EVENTS).contains(event))
+                    return "ERROR: event must be one of " + Arrays.toString(Alerts.EVENTS);
+                JSONObject preview = new JSONObject().put("id", 0).put("app", pkg).put("event", event)
+                        .put("contact", args.optString("contact", "").trim()).put("keyword", args.optString("keyword", "").trim())
+                        .put("seconds", Math.max(5, Math.min(300, args.optInt("seconds", 30))))
+                        .put("only_silent", args.optBoolean("only_when_silent", true));
+                String desc = Alerts.describe(ctx, preview).replaceFirst("^#0 ", "");
+                if (!confirmer.confirm("Crear alerta de sonido",
+                        "¿Vigilar las notificaciones y sonar una alarma por el altavoz cuando llegue:\n\n" + desc + "?\n\n"
+                                + "Las notificaciones solo se comparan con esta regla en el teléfono; no se guardan ni se envían a ningún sitio.")) {
+                    return "DENIED: the user did not approve this alert rule.";
+                }
+                JSONObject r = Alerts.add(ctx, pkg, event, preview.optString("contact"), preview.optString("keyword"),
+                        preview.optInt("seconds"), preview.optBoolean("only_silent"), "");
+                String warn = Alerts.accessGranted(ctx) ? ""
+                        : "\nWARNING: notification access is NOT granted yet, so the rule cannot work. Call setup(action='open', "
+                        + "item='notification_access') and tell the user to turn on 'Mobile Assistant: alertas de sonido' "
+                        + "(if Android says 'Restricted setting', first App info > ⋮ > Allow restricted settings).";
+                String tip = Setup.isXiaomi() ? "\nTip for the user: on Xiaomi also enable Autostart and battery 'No restrictions' so it keeps working with the app closed." : "";
+                return "Created rule: " + Alerts.describe(ctx, r) + warn + tip
+                        + "\nTell the user that the contact name must match how it appears in the notification (their contact name), "
+                        + "and offer sound_alerts(action='test') so they hear it.";
+            }
+            case "remove":
+                if (id < 0) return "ERROR: give the rule id (see action='list')\n" + Alerts.status(ctx);
+                return Alerts.remove(ctx, id) ? "Removed rule #" + id + ".\n" + Alerts.status(ctx) : "No rule #" + id;
+            case "pause":
+            case "resume":
+                if (id < 0) return "ERROR: give the rule id (see action='list')";
+                return Alerts.setEnabled(ctx, id, action.equals("resume")) ? (action.equals("resume") ? "Resumed" : "Paused") + " rule #" + id
+                        : "No rule #" + id;
+            case "test":
+                Alerts.Player.start(ctx, "Prueba de alerta", Math.max(3, Math.min(15, args.optInt("seconds", 5))), null);
+                return "Playing the alarm for a few seconds through the speaker (alarm volume, also on silent). "
+                        + "Ask the user whether they heard it.";
+            case "stop":
+                Alerts.Player.stop();
+                return "Alarm stopped.";
+            default:
+                return "ERROR: action must be add, list, remove, pause, resume, test or stop";
         }
     }
 

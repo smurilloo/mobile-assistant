@@ -223,6 +223,47 @@ public class MainActivity extends Activity implements Tools.Confirmer {
                 .show();
     }
 
+    // ------------------------------------------------------------------ sound alerts
+
+    private void showSoundAlerts() {
+        if (isFinishing()) return;
+        org.json.JSONArray rules = Alerts.rules(this);
+        boolean access = Alerts.accessGranted(this);
+        String[] rows = new String[rules.length()];
+        for (int i = 0; i < rows.length; i++) rows[i] = Alerts.describe(this, rules.optJSONObject(i));
+        AlertDialog.Builder b = new AlertDialog.Builder(this)
+                .setTitle("Alertas de sonido" + (access ? "" : " ⛔ sin acceso a notificaciones"));
+        if (rows.length == 0) {
+            b.setMessage((access ? "" : "Primero activa el acceso a notificaciones (botón de abajo).\n\n")
+                    + "No hay alertas. Pídeselas al asistente, por ejemplo:\n\n"
+                    + "«Avísame con sonido cuando Mamá me llame por WhatsApp»\n"
+                    + "«Haz sonar una alarma si tengo una llamada perdida de Juan»\n\n"
+                    + "Sonará una alarma por el altavoz aunque el móvil esté en silencio. Se detiene al contestar o rechazar la "
+                    + "llamada, al desbloquear el móvil o al tocar «Detener».");
+        } else {
+            b.setItems(rows, (d, w) -> {
+                org.json.JSONObject r = rules.optJSONObject(w);
+                int id = r.optInt("id");
+                boolean on = r.optBoolean("enabled", true);
+                new AlertDialog.Builder(this).setTitle("Alerta #" + id).setMessage(Alerts.describe(this, r))
+                        .setPositiveButton(on ? "Pausar" : "Reanudar", (d2, w2) -> { Alerts.setEnabled(this, id, !on); showSoundAlerts(); })
+                        .setNeutralButton("Borrar", (d2, w2) -> new AlertDialog.Builder(this)
+                                .setMessage("¿Borrar la alerta #" + id + "?")
+                                .setPositiveButton("Borrar", (d3, w3) -> { Alerts.remove(this, id); showSoundAlerts(); })
+                                .setNegativeButton("Cancelar", null).show())
+                        .setNegativeButton("Cerrar", null).show();
+            });
+        }
+        if (Alerts.Player.playing())
+            b.setPositiveButton("Detener alarma", (d, w) -> Alerts.Player.stop());
+        else
+            b.setPositiveButton("Probar sonido", (d, w) -> Alerts.Player.start(this, "Prueba de alerta", 5, null));
+        b.setNeutralButton(access ? "Cerrar" : "Dar acceso", (d, w) -> {
+            if (!access) Toast.makeText(this, Setup.open(this, "notification_access"), Toast.LENGTH_SHORT).show();
+        });
+        b.show();
+    }
+
     // ------------------------------------------------------------------ setup checklist
 
     private void showSetupChecklist() {
@@ -503,6 +544,7 @@ public class MainActivity extends Activity implements Tools.Confirmer {
         menu.add(0, 1, 0, "Nueva sesión");
         menu.add(0, 6, 0, "Historial").setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS | MenuItem.SHOW_AS_ACTION_WITH_TEXT);
         menu.add(0, 7, 0, "Borrar sesiones (todas o últimas N)…");
+        menu.add(0, 9, 0, "Alertas de sonido");
         menu.add(0, 8, 0, "Configuración necesaria (checklist)");
         menu.add(0, 2, 0, "Ajustes / proveedor LLM");
         menu.add(0, 3, 0, "Permiso de archivos");
@@ -525,6 +567,9 @@ public class MainActivity extends Activity implements Tools.Confirmer {
                 return true;
             case 8:
                 showSetupChecklist();
+                return true;
+            case 9:
+                showSoundAlerts();
                 return true;
             case 2:
                 startActivity(new Intent(this, SettingsActivity.class));

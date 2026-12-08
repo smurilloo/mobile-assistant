@@ -59,6 +59,10 @@ public final class Setup {
                 Build.VERSION.SDK_INT >= 30 && a11y, false,
                 Build.VERSION.SDK_INT >= 30 ? "Works automatically once screen control is ON."
                         : "Not available: needs Android 11 or newer."));
+        out.add(new Item("notification_access", "Acceso a notificaciones (alertas de sonido: llamadas de WhatsApp, etc.)",
+                Alerts.accessGranted(c), false,
+                "Settings > Notification access / Acceso a notificaciones (Device & app notifications) > "
+                        + "'Mobile Assistant: alertas de sonido' > ON." + restricted));
         boolean battery = c.getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(c.getPackageName());
         out.add(new Item("battery", "Sin restricciones de batería (que Android no apague el asistente)", battery, true,
                 "Allow 'Don't optimize' / 'Sin restricciones' for Mobile Assistant."));
@@ -104,6 +108,11 @@ public final class Setup {
                 if (ScreenService.enableWithSecureSettings(c)) return "Enabled automatically (WRITE_SECURE_SETTINGS).";
                 i = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
                 what = "Accessibility settings";
+                break;
+            case "notification_access":
+                if (Alerts.enableWithSecureSettings(c)) return "Enabled automatically (WRITE_SECURE_SETTINGS).";
+                i = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
+                what = "Notification access settings";
                 break;
             case "restricted":
             case "autostart_fallback":
