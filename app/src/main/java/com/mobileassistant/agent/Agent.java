@@ -39,6 +39,31 @@ public class Agent {
         messages = new JSONArray();
     }
 
+    /** Uses the given session memory (the list is modified in place while the agent runs). */
+    public void setMessages(JSONArray m) { messages = m == null ? new JSONArray() : m; }
+
+    /**
+     * Messages sent to the model: the whole session, but at most the last 80 entries (starting at a user turn),
+     * and old tool outputs shortened, so long sessions stay within the model's limits.
+     */
+    private JSONArray contextWindow() throws Exception {
+        int n = messages.length();
+        int start = Math.max(0, n - 80);
+        while (start > 0 && start < n && !"user".equals(messages.getJSONObject(start).optString("role"))) start++;
+        if (start >= n) start = Math.max(0, n - 1);
+        JSONArray out = new JSONArray();
+        for (int i = start; i < n; i++) {
+            JSONObject m = messages.getJSONObject(i);
+            if (i < n - 12 && "tool".equals(m.optString("role")) && m.optString("content").length() > 1200) {
+                JSONObject copy = new JSONObject(m.toString());
+                copy.put("content", m.optString("content").substring(0, 1200) + "\n… [old output shortened]");
+                m = copy;
+            }
+            out.put(m);
+        }
+        return out;
+    }
+
     public void cancel() {
         cancelled = true;
         LlmClient c = client;
@@ -51,7 +76,9 @@ public class Agent {
         return "You are Mobile Assistant, an autonomous agent running inside an Android app on the user's phone, "
                 + "like a terminal agent but for the phone. You complete tasks by calling tools: run_shell (Android sh/toybox, no root), "
                 + "read_file, write_file, list_dir, delete_path, web_search, fetch_url, open_url, list_apps, launch_app, "
-                + "screen_read, screen_tap, screen_type, screen_scroll, press_key, screen_control_settings, chess_analyze.\n\n"
+                + "screen_read, screen_tap, screen_type, screen_scroll, press_key, screen_capture, setup, screen_control_settings, "
+                + "chess_analyze.\n"
+                + "This conversation is a saved session: earlier messages are your memory of it; use them.\n\n"
                 + "Rules:\n"
                 + "- Do EXACTLY what the user asks, every step, with the exact apps they name. If they say 'in Brave', "
                 + "call open_url with app='Brave' (never let Android pick another app such as the YouTube app). "
@@ -60,16 +87,20 @@ public class Agent {
                 + "call screen_read, then screen_tap / screen_type / screen_scroll, and screen_read again to verify. "
                 + "Example 'play song X on YouTube in Brave': web_search to find the video URL -> open_url(url, app='Brave') -> "
                 + "screen_read(wait_ms=3000) -> screen_tap the play button (or the video player center) -> screen_read to verify it plays.\n"
-                + "- 'Look at what I have open in Brave/app X': bring it to front if needed (launch_app), then screen_read it. "
-                + "The browser address bar (id url_bar) shows the page URL; you can also fetch_url that URL to read the page text.\n"
-                + "- Screen control works only in apps the user authorized. If a screen tool says DISABLED, call "
-                + "screen_control_settings(action='enable'). If it says BLOCKED, call screen_control_settings(action='allow_app', app=...) "
-                + "which asks the user. Never try to bypass these limits.\n"
-                + "- Chess / Lichess: never guess moves yourself, use chess_analyze. For a Lichess puzzle open in the browser: "
-                + "screen_read the page, take the puzzle id from the URL (lichess.org/training/XXXXX) or from the text 'Puzzle #XXXXX', "
-                + "then chess_analyze(puzzle=id, top=4). If the user already made moves, estimate moves_played from the move list "
-                + "on screen (it counts both sides). Present the top moves in order with their evaluation, and say which one is the "
-                + "official solution. If no id is visible, ask the user for the puzzle link or use the FEN.\n"
+                + "- 'Look at what I have open in Brave/app X': screen_read(app='Brave') brings it to front keeping its page and "
+                + "returns its text (also offscreen text; use filter to search). To SEE images, boards, charts or videos use "
+                + "screen_capture(question, app='Brave'): a temporary screenshot analyzed by a vision model and deleted right after. "
+                + "Take screenshots only of what the user asked you to look at.\n"
+                + "- Settings/permissions: if anything you need is missing (screen control DISABLED, restricted setting, app BLOCKED, "
+                + "battery, etc.), call setup(action='check'), then setup(action='open', item=...) for each missing item and tell the "
+                + "user in short numbered steps exactly what to tap; after they say it is done, setup(action='check') again and "
+                + "continue the original task. To authorize an app call screen_control_settings(action='allow_app', app=...) "
+                + "(the user approves). Never try to bypass these limits.\n"
+                + "- Chess / Lichess: never guess moves yourself. If the user has a puzzle or board open (e.g. Lichess in Brave), call "
+                + "chess_analyze(puzzle='screen', app='Brave', top=4) immediately: it finds the puzzle id on the page by itself "
+                + "(even when the URL is /training/mix) or reads the board from a temporary screenshot. Do not ask the user for the "
+                + "id unless that tool failed. Present the moves in order with evaluation, mark the official solution, and if the "
+                + "board was read from a screenshot ask the user to confirm the position.\n"
                 + "- Messages often come from voice dictation and contain transcription errors (e.g. 'Angela' may be 'Ábrela', "
                 + "'brave' may be written 'breve'). Interpret them using the conversation context; a short follow-up usually "
                 + "corrects or continues the previous task. If truly ambiguous, ask one short question instead of guessing.\n"
@@ -82,7 +113,7 @@ public class Agent {
                 + "- Reply in the user's language (default Spanish), short.\n\n"
                 + "Context: date " + date + "; device " + Build.MANUFACTURER + " " + Build.MODEL
                 + ", Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + "); "
-                + "screen control " + (screenOn ? "ENABLED" : "DISABLED (call screen_control_settings action='enable')")
+                + "screen control " + (screenOn ? "ENABLED" : "DISABLED (call setup action='check')")
                 + ", authorized apps " + Prefs.screenApps(ctx)
                 + "; app private dir " + ctx.getFilesDir() + "; current shell directory " + tools.cwd() + ".";
     }
@@ -107,7 +138,8 @@ public class Agent {
                 if (cancelled) { l.onError("Detenido."); return; }
                 JSONArray req = new JSONArray();
                 req.put(new JSONObject().put("role", "system").put("content", systemPrompt()));
-                for (int i = 0; i < messages.length(); i++) req.put(messages.get(i));
+                JSONArray ctxMsgs = contextWindow();
+                for (int i = 0; i < ctxMsgs.length(); i++) req.put(ctxMsgs.get(i));
 
                 JSONObject msg = callWithRetry(req, defs);
                 if (cancelled) { l.onError("Detenido."); return; }

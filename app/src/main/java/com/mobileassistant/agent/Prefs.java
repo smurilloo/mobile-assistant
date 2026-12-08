@@ -34,6 +34,14 @@ public final class Prefs {
                 .putString("url_" + id, url.trim()).apply();
     }
 
+    /** Model used for screenshots/images. OpenRouter default: free NVIDIA Nemotron VL. */
+    public static String visionModel(Context c, String id) {
+        String m = sp(c).getString("vmodel_" + id, "");
+        if (!m.isEmpty()) return m.trim();
+        return id.equals("openrouter") ? "nvidia/nemotron-3.5-super-vl:free" : model(c, id);
+    }
+    public static void setVisionModel(Context c, String id, String m) { sp(c).edit().putString("vmodel_" + id, m.trim()).apply(); }
+
     public static boolean confirmAllShell(Context c) { return sp(c).getBoolean("confirm_all_shell", false); }
     public static void setConfirmAllShell(Context c, boolean v) { sp(c).edit().putBoolean("confirm_all_shell", v).apply(); }
 

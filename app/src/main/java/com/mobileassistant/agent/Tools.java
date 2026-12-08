@@ -144,9 +144,31 @@ public class Tools {
             a.put(fn("launch_app", "Open an installed app by package name or app label.",
                     new JSONObject().put("app", prop("string", "Package name (com.example.app) or visible app name")), "app"));
             a.put(fn("screen_read",
-                    "Read what is on the screen right now (any app): elements with index, type, text and center coordinates. "
-                            + "Use it after opening an app/page to see what to tap. Needs screen control enabled.",
-                    new JSONObject().put("wait_ms", prop("integer", "Wait before reading so the page loads (default 1500)"))));
+                    "Read the elements on screen (index, type, text, center coordinates), including web-page text scrolled out "
+                            + "of view (marked offscreen). Pass 'app' to bring that app (e.g. Brave) to the front first, keeping its "
+                            + "current page. Pass 'filter' to list only elements containing a text. Text-only: for boards, images, "
+                            + "videos or canvas use screen_capture.",
+                    new JSONObject()
+                            .put("app", prop("string", "Optional app to bring to front first, e.g. 'Brave'"))
+                            .put("filter", prop("string", "Optional text to search for, e.g. 'Puzzle'"))
+                            .put("wait_ms", prop("integer", "Wait before reading so the page loads (default 1500)"))));
+            a.put(fn("screen_capture",
+                    "Take a TEMPORARY screenshot of an authorized app (e.g. Brave) and have a vision model look at it, answering "
+                            + "your question about the image. The screenshot is deleted right after. Use it when the user asks you "
+                            + "to look at/analyze what is on screen, or when screen_read cannot see it (images, boards, charts, video).",
+                    new JSONObject()
+                            .put("question", prop("string", "What to look for or analyze in the image (be specific)"))
+                            .put("app", prop("string", "Optional app to bring to front first, e.g. 'Brave'")),
+                    "question"));
+            a.put(fn("setup",
+                    "Check and fix the phone configuration the assistant needs (screen control/accessibility, restricted settings, "
+                            + "authorized apps, battery, Xiaomi autostart, notifications, files, updates, API key). "
+                            + "action='check' lists what is OK/missing with how to fix it; action='open' with item=<id> opens the exact "
+                            + "settings page so you can guide the user step by step.",
+                    new JSONObject()
+                            .put("action", prop("string", "check | open"))
+                            .put("item", prop("string", "Item id from check, for action='open'")),
+                    "action"));
             a.put(fn("screen_tap", "Tap an element on the screen: by index from the last screen_read, by its visible text, or by x,y coordinates.",
                     new JSONObject()
                             .put("index", prop("integer", "Element index from screen_read"))
@@ -173,10 +195,12 @@ public class Tools {
                     "action"));
             a.put(fn("chess_analyze",
                     "Analyze a chess position with an engine and return the best moves (multi-PV, with evaluation and lines). "
-                            + "Works with Lichess puzzles: pass the puzzle id (5 chars), its URL (lichess.org/training/XXXXX), "
-                            + "or 'daily'; it also returns the official solution. Or pass any FEN.",
+                            + "puzzle='screen' (use this when the user has a puzzle/board open, e.g. Lichess in Brave): finds the "
+                            + "puzzle id on the page by itself, and if there is none, takes a temporary screenshot and reads the board. "
+                            + "Also accepts a Lichess puzzle id (5 chars), URL (lichess.org/training/XXXXX) or 'daily', or any FEN.",
                     new JSONObject()
-                            .put("puzzle", prop("string", "Lichess puzzle id, URL, 'Puzzle #XXXXX' text, or 'daily'"))
+                            .put("puzzle", prop("string", "'screen', a Lichess puzzle id/URL, or 'daily'"))
+                            .put("app", prop("string", "With puzzle='screen': app showing the board (default Brave)"))
                             .put("fen", prop("string", "FEN of the position (if not a Lichess puzzle)"))
                             .put("moves_played", prop("integer", "For puzzles: how many solution moves (both sides) were already played on the board (default 0)"))
                             .put("top", prop("integer", "How many best moves to return (default 4, max 5)"))));
@@ -199,15 +223,29 @@ public class Tools {
                 case "web_search": return webSearch(args.getString("query"), args.optInt("max_results", 8));
                 case "fetch_url": return fetchUrl(args.getString("url"), args.optInt("max_chars", 15000));
                 case "open_url": return openUrl(args.getString("url"), args.optString("app", ""));
-                case "screen_read": return screen.read(args.optInt("wait_ms", 1500));
+                case "screen_read": {
+                    String err = front(args.optString("app", ""));
+                    return err != null ? err : screen.read(args.optInt("wait_ms", 1500), args.optString("filter", ""));
+                }
+                case "screen_capture": return screenCapture(args.getString("question"), args.optString("app", ""));
+                case "setup": {
+                    String act = args.getString("action");
+                    if (act.equals("open")) return Setup.open(ctx, args.optString("item", "")) + "\n\n" + Setup.report(ctx);
+                    return Setup.report(ctx);
+                }
                 case "screen_tap": return screen.tap(args.optInt("index", -1), args.optString("text", ""),
                         args.optInt("x", -1), args.optInt("y", -1));
                 case "screen_type": return screen.type(args.getString("text"), args.optString("target", ""), args.optBoolean("submit", false));
                 case "screen_scroll": return screen.swipe(args.optString("direction", "down"));
                 case "press_key": return screen.key(args.getString("key"));
                 case "screen_control_settings": return screenSettings(args.getString("action"), args.optString("app", ""));
-                case "chess_analyze": return ChessTools.analyze(args.optString("puzzle", ""), args.optString("fen", ""),
-                        args.optInt("moves_played", 0), args.optInt("top", 4));
+                case "chess_analyze": {
+                    String pz = args.optString("puzzle", "").trim();
+                    String fen = args.optString("fen", "").trim();
+                    if (pz.equalsIgnoreCase("screen") || (pz.isEmpty() && fen.isEmpty()))
+                        return chessFromScreen(args.optString("app", ""), args.optInt("moves_played", 0), args.optInt("top", 4));
+                    return ChessTools.analyze(pz, fen, args.optInt("moves_played", 0), args.optInt("top", 4));
+                }
                 case "list_apps": return listApps(args.optString("filter", ""));
                 case "launch_app": return launchApp(args.getString("app"));
                 default: return "ERROR: unknown tool '" + name + "'";
@@ -574,6 +612,69 @@ public class Tools {
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         ctx.startActivity(launch);
         return "Launched " + appLabel(pkg) + " (" + pkg + ")";
+    }
+
+    // ------------------------------------------------------------------ screenshots & screen chess
+
+    /** Brings the named app to the front if given. Returns an error text or null. */
+    private String front(String app) throws Exception {
+        if (app == null || app.trim().isEmpty()) return null;
+        if (ScreenService.get() == null) return ScreenTools.NOT_ENABLED;
+        String pkg = resolvePackage(app.trim());
+        if (pkg == null) return "ERROR: app not installed: " + app;
+        return screen.bringToFront(pkg);
+    }
+
+    private String screenCapture(String question, String app) throws Exception {
+        String err = front(app);
+        if (err != null) return err;
+        Thread.sleep(500);
+        File shot = screen.screenshot();
+        try {
+            Vision.Answer a = Vision.ask(ctx, shot, question);
+            return "Screenshot of " + screen.foregroundPackage() + " analyzed by " + a.model
+                    + " (temporary image already deleted):\n" + a.text;
+        } finally {
+            shot.delete();
+        }
+    }
+
+    private String chessFromScreen(String app, int movesPlayed, int top) throws Exception {
+        if (ScreenService.get() == null) return ScreenTools.NOT_ENABLED + "\nUse setup(action='check') and guide the user.";
+        String pkg = resolvePackage(app == null || app.trim().isEmpty() ? "Brave" : app.trim());
+        if (pkg == null) return "ERROR: app not installed: " + app;
+        String err = screen.bringToFront(pkg);
+        if (err != null) return err;
+        Thread.sleep(800);
+        // 1) Puzzle id written on the page (works even when the URL is lichess.org/training/mix).
+        for (int attempt = 0; attempt < 3; attempt++) {
+            String text = screen.allText();
+            if (text.isEmpty()) return "BLOCKED or unreadable screen. " + screen.read(0, "");
+            String id = ChessTools.findPuzzleIdInText(text);
+            if (id != null) {
+                return "Found Lichess puzzle id " + id + " on the page.\n" + ChessTools.analyze(id, "", movesPlayed, top);
+            }
+            if (attempt < 2) { screen.swipe("down"); Thread.sleep(1200); }
+        }
+        screen.swipe("up");
+        screen.swipe("up");
+        Thread.sleep(1000);
+        // 2) No id: read the board from a temporary screenshot.
+        File shot = screen.screenshot();
+        Vision.Answer a;
+        try {
+            a = Vision.ask(ctx, shot, ChessTools.VISION_FEN_PROMPT);
+        } finally {
+            shot.delete();
+        }
+        String fen = ChessTools.fenFromVision(a.text);
+        if (fen == null) {
+            return "No puzzle id on the page and the vision model (" + a.model + ") did not return a valid position:\n"
+                    + Tools.clip(a.text, 1500) + "\nAsk the user to open the puzzle link (Share) or tell you the FEN.";
+        }
+        return "No puzzle id on the page; board read from a temporary screenshot by " + a.model
+                + ". WARNING: image reading can confuse pieces; tell the user to check this position: " + fen + "\n\n"
+                + ChessTools.analyze("", fen, 0, top);
     }
 
     // ------------------------------------------------------------------ screen control settings

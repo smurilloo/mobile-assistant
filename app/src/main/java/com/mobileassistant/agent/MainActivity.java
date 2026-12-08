@@ -52,7 +52,13 @@ public class MainActivity extends Activity implements Tools.Confirmer {
     private volatile AlertDialog pendingDialog;
     private volatile CountDownLatch pendingLatch;
     private volatile boolean resumed;
-    private static boolean updateChecked;
+    private static boolean updateChecked, setupShown;
+    private SessionStore store;
+    private SessionStore.Session session;
+
+    private static final String GREETING = "Hola 👋 Soy tu asistente. Puedo ejecutar comandos, manejar archivos, buscar en la web, "
+            + "abrir apps, leer y tocar la pantalla de las apps que autorices, y mirar pantallazos temporales cuando me lo pidas.\n"
+            + "Recuerdo todo lo de esta sesión. Nunca borraré ni sobrescribiré nada sin pedirte permiso.";
 
     @Override
     protected void onCreate(Bundle b) {
@@ -61,19 +67,163 @@ public class MainActivity extends Activity implements Tools.Confirmer {
         // Re-enables screen control automatically (e.g. after an update) if WRITE_SECURE_SETTINGS was granted.
         if (ScreenService.get() == null) ScreenService.enableWithSecureSettings(this);
         agent = new Agent(this, this);
+        store = new SessionStore(this);
         buildUi();
-        addInfo("Hola 👋 Soy tu asistente. Puedo ejecutar comandos en el teléfono, manejar archivos, buscar en la web y abrir apps.\n"
-                + "Nunca borraré ni sobrescribiré nada sin pedirte permiso.");
+        openSession(store.current());
         maybeAskStorage();
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != 0)
             requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 2);
         if (!updateChecked) { updateChecked = true; checkUpdate(true); }
+        if (!setupShown && ScreenService.get() == null) {
+            setupShown = true;
+            list.postDelayed(this::showSetupChecklist, 800);
+        }
     }
 
     @Override
     protected void onPause() {
         resumed = false;
+        if (!busy && session != null) store.save(session);
         super.onPause();
+    }
+
+    // ------------------------------------------------------------------ sessions
+
+    /** Shows a session and gives its memory to the agent. */
+    private void openSession(SessionStore.Session s) {
+        session = s;
+        store.setCurrent(s.id);
+        agent.setMessages(s.messages);
+        list.removeAllViews();
+        addInfo(GREETING);
+        for (int i = 0; i < s.display.length(); i++) {
+            org.json.JSONObject d = s.display.optJSONObject(i);
+            if (d != null) render(d.optString("k"), d.optString("h"), d.optString("t"));
+        }
+        if (s.display.length() > 0) addInfo("— Sesión retomada: " + s.title + " —");
+    }
+
+    /** Renders a bubble and stores it in the current session. Call on the UI thread. */
+    private void record(String kind, String header, String text) {
+        render(kind, header, text);
+        try {
+            session.display.put(new org.json.JSONObject().put("k", kind).put("h", header).put("t", text));
+        } catch (Exception ignored) {}
+    }
+
+    private void render(String kind, String header, String text) {
+        switch (kind) {
+            case "user": bubble(text, USER_BG, Color.WHITE, true, false); break;
+            case "assistant": addAssistant(text); break;
+            case "tool": addTool(header, text); break;
+            case "error": bubble("⚠ " + text, Color.parseColor("#7F1D1D"), TEXT, false, false); break;
+            default: addInfo(text);
+        }
+    }
+
+    private void newSession() {
+        if (busy) { Toast.makeText(this, "Espera a que termine la tarea o pulsa Detener", Toast.LENGTH_SHORT).show(); return; }
+        if (session != null && session.display.length() > 0) store.save(session);
+        openSession(store.create());
+    }
+
+    private void showSessions() {
+        if (busy) { Toast.makeText(this, "Espera a que termine la tarea o pulsa Detener", Toast.LENGTH_SHORT).show(); return; }
+        store.save(session);
+        java.util.List<SessionStore.Session> all = store.list();
+        java.text.SimpleDateFormat df = new java.text.SimpleDateFormat("dd/MM HH:mm", java.util.Locale.getDefault());
+        String[] items = new String[all.size()];
+        for (int i = 0; i < all.size(); i++) {
+            SessionStore.Session s = all.get(i);
+            items[i] = (s.id.equals(session.id) ? "● " : "") + s.title + "\n   " + df.format(new java.util.Date(s.updated))
+                    + " · " + s.userTurns() + " mensajes";
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Sesiones guardadas (" + all.size() + ")")
+                .setItems(items, (d, w) -> {
+                    SessionStore.Session s = store.load(all.get(w).id);
+                    if (s != null) openSession(s);
+                })
+                .setPositiveButton("Nueva sesión", (d, w) -> newSession())
+                .setNeutralButton("Borrar…", (d, w) -> showDeleteSessions())
+                .setNegativeButton("Cerrar", null)
+                .show();
+    }
+
+    private void showDeleteSessions() {
+        if (busy) { Toast.makeText(this, "Espera a que termine la tarea o pulsa Detener", Toast.LENGTH_SHORT).show(); return; }
+        store.save(session);
+        int total = store.list().size();
+        new AlertDialog.Builder(this)
+                .setTitle("Borrar sesiones (" + total + " guardadas)")
+                .setItems(new String[]{"Borrar las últimas N sesiones…", "Borrar TODAS las sesiones"}, (d, w) -> {
+                    if (w == 1) {
+                        new AlertDialog.Builder(this).setTitle("¿Borrar todas?")
+                                .setMessage("Se borrarán las " + total + " sesiones y su memoria. No se puede deshacer.")
+                                .setPositiveButton("Borrar todas", (d2, w2) -> {
+                                    int n = store.deleteAll();
+                                    openSession(store.create());
+                                    Toast.makeText(this, "Borradas " + n + " sesiones", Toast.LENGTH_SHORT).show();
+                                })
+                                .setNegativeButton("Cancelar", null).show();
+                    } else {
+                        EditText num = new EditText(this);
+                        num.setInputType(InputType.TYPE_CLASS_NUMBER);
+                        num.setHint("Número de sesiones (las más recientes)");
+                        num.setPadding(dp(20), dp(12), dp(20), dp(12));
+                        new AlertDialog.Builder(this).setTitle("¿Cuántas de las últimas sesiones borrar?")
+                                .setView(num)
+                                .setPositiveButton("Borrar", (d2, w2) -> {
+                                    int n;
+                                    try { n = Integer.parseInt(num.getText().toString().trim()); } catch (Exception e) { n = 0; }
+                                    if (n <= 0) return;
+                                    java.util.List<String> ids = store.deleteLast(n);
+                                    if (ids.contains(session.id)) {
+                                        java.util.List<SessionStore.Session> rest = store.list();
+                                        openSession(rest.isEmpty() ? store.create() : rest.get(0));
+                                    }
+                                    Toast.makeText(this, "Borradas " + ids.size() + " sesiones", Toast.LENGTH_SHORT).show();
+                                })
+                                .setNegativeButton("Cancelar", null).show();
+                    }
+                })
+                .setNegativeButton("Cancelar", null)
+                .show();
+    }
+
+    // ------------------------------------------------------------------ setup checklist
+
+    private void showSetupChecklist() {
+        if (isFinishing()) return;
+        java.util.List<Setup.Item> items = Setup.check(this);
+        String[] rows = new String[items.size()];
+        int missing = 0;
+        for (int i = 0; i < items.size(); i++) {
+            Setup.Item it = items.get(i);
+            if (!it.ok && it.critical) missing++;
+            rows[i] = (it.ok ? "✅ " : (it.critical ? "⛔ " : "⚠️ ")) + it.title;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(missing == 0 ? "Configuración: todo listo" : "Configuración: faltan " + missing + " pasos importantes")
+                .setItems(rows, (d, w) -> {
+                    Setup.Item it = items.get(w);
+                    if (it.id.equals("accessibility") && Build.VERSION.SDK_INT >= 33 && !it.ok) {
+                        new AlertDialog.Builder(this).setTitle("Activar control de pantalla")
+                                .setMessage("1. Toca \"Abrir Accesibilidad\" → Apps descargadas → \"Mobile Assistant: control de pantalla\" → Activar.\n\n"
+                                        + "2. Si sale \"Ajuste restringido\": vuelve aquí, toca \"Info de la app\" → menú ⋮ arriba a la derecha → "
+                                        + "\"Permitir ajustes restringidos\" (confirma con tu huella/PIN) y repite el paso 1.\n\n"
+                                        + (Setup.isXiaomi() ? "3. En Xiaomi activa también \"Inicio automático\" y batería \"Sin restricciones\", "
+                                        + "o el sistema lo apagará al cerrar la app." : ""))
+                                .setPositiveButton("Abrir Accesibilidad", (d2, w2) -> Setup.open(this, "accessibility"))
+                                .setNeutralButton("Info de la app", (d2, w2) -> Setup.open(this, "restricted"))
+                                .setNegativeButton("Cerrar", null).show();
+                    } else {
+                        String r = Setup.open(this, it.id);
+                        Toast.makeText(this, r, Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("Cerrar", null)
+                .show();
     }
 
     @Override
@@ -205,20 +355,27 @@ public class MainActivity extends Activity implements Tools.Confirmer {
         String text = input.getText().toString().trim();
         if (text.isEmpty()) return;
         input.setText("");
-        bubble(text, USER_BG, Color.WHITE, true, false);
+        if (session.userTurns() == 0) session.title = text.length() > 50 ? text.substring(0, 50) + "…" : text;
+        record("user", "", text);
         setBusy(true);
         new Thread(() -> agent.run(text, new Agent.Listener() {
-            @Override public void onAssistantText(String t) { runOnUiThread(() -> addAssistant(t)); }
+            @Override public void onAssistantText(String t) { runOnUiThread(() -> record("assistant", "", t)); }
             @Override public void onToolCall(String name, String args) {
-                runOnUiThread(() -> addTool("▶ " + name, args.replace("\\/", "/")));
+                runOnUiThread(() -> record("tool", "▶ " + name, args.replace("\\/", "/")));
             }
             @Override public void onToolResult(String name, String result) {
-                runOnUiThread(() -> addTool("◀ " + name, result));
+                runOnUiThread(() -> record("tool", "◀ " + name, result));
             }
             @Override public void onError(String m) {
-                runOnUiThread(() -> bubble("⚠ " + m, Color.parseColor("#7F1D1D"), TEXT, false, false));
+                runOnUiThread(() -> record("error", "", m));
             }
-            @Override public void onFinished() { runOnUiThread(() -> setBusy(false)); }
+            @Override public void onFinished() {
+                runOnUiThread(() -> {
+                    setBusy(false);
+                    store.save(session);
+                    if (!resumed) AgentService.notifyDone(MainActivity.this);
+                });
+            }
         }), "agent").start();
     }
 
@@ -270,7 +427,7 @@ public class MainActivity extends Activity implements Tools.Confirmer {
             pendingDialog = null;
         }
         final boolean ok = allowed[0];
-        runOnUiThread(() -> addInfo(ok ? "✅ Permitido: " + title : "🚫 Denegado: " + title));
+        runOnUiThread(() -> record("info", "", ok ? "✅ Permitido: " + title : "🚫 Denegado: " + title));
         return ok;
     }
 
@@ -311,10 +468,13 @@ public class MainActivity extends Activity implements Tools.Confirmer {
 
     @Override
     public boolean onCreateOptionsMenu(Menu menu) {
-        menu.add(0, 1, 0, "Nueva conversación");
+        menu.add(0, 1, 0, "Nueva sesión");
+        menu.add(0, 6, 0, "Sesiones guardadas…");
+        menu.add(0, 7, 0, "Borrar sesiones (todas o últimas N)…");
+        menu.add(0, 8, 0, "Configuración necesaria (checklist)");
         menu.add(0, 2, 0, "Ajustes / proveedor LLM");
         menu.add(0, 3, 0, "Permiso de archivos");
-        menu.add(0, 4, 0, "Control de pantalla (tocar/escribir en apps)");
+        menu.add(0, 4, 0, "Control de pantalla (ayuda)");
         menu.add(0, 5, 0, "Buscar actualización (v" + BuildConfig.VERSION_NAME + ")");
         return true;
     }
@@ -323,10 +483,16 @@ public class MainActivity extends Activity implements Tools.Confirmer {
     public boolean onOptionsItemSelected(MenuItem item) {
         switch (item.getItemId()) {
             case 1:
-                if (busy) stop();
-                agent.reset();
-                list.removeAllViews();
-                addInfo("Nueva conversación.");
+                newSession();
+                return true;
+            case 6:
+                showSessions();
+                return true;
+            case 7:
+                showDeleteSessions();
+                return true;
+            case 8:
+                showSetupChecklist();
                 return true;
             case 2:
                 startActivity(new Intent(this, SettingsActivity.class));

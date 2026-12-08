@@ -16,6 +16,7 @@ import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
+import java.io.File;
 
 /** Screen reading and control of other apps through {@link ScreenService}. */
 public class ScreenTools {
@@ -60,7 +61,7 @@ public class ScreenTools {
             if (sb.length() > 0) sb.append(" / ");
             sb.append(n.getContentDescription());
         }
-        if (sb.length() == 0 && Build.VERSION.SDK_INT >= 26 && n.getHintText() != null) sb.append("hint: ").append(n.getHintText());
+        if (sb.length() == 0 && Build.VERSION.SDK_INT >= 26 && n.getHintText() != null && n.getHintText().toString().trim().length() > 0) sb.append("hint: ").append(n.getHintText());
         return sb.toString().replace('\n', ' ');
     }
 
@@ -76,7 +77,32 @@ public class ScreenTools {
 
     // ------------------------------------------------------------------ read
 
-    public String read(int waitMs) throws Exception {
+    /** Package of the app in front, or null. */
+    public String foregroundPackage() {
+        ScreenService s = ScreenService.get();
+        AccessibilityNodeInfo root = s == null ? null : s.getRootInActiveWindow();
+        return root == null || root.getPackageName() == null ? null : root.getPackageName().toString();
+    }
+
+    /** Brings an installed app to the front (keeps its current page/tab) and waits for it. */
+    public String bringToFront(String pkg) throws Exception {
+        if (pkg == null) return null;
+        if (pkg.equals(foregroundPackage())) return null;
+        android.content.Intent launch = ctx.getPackageManager().getLaunchIntentForPackage(pkg);
+        if (launch == null) return "ERROR: cannot open " + pkg;
+        launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK | android.content.Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+        ctx.startActivity(launch);
+        for (int i = 0; i < 20 && !pkg.equals(foregroundPackage()); i++) Thread.sleep(250);
+        Thread.sleep(1200);
+        return null;
+    }
+
+    /**
+     * Lists screen elements. Elements scrolled out of view are included and marked "offscreen"
+     * (web pages keep them in the tree), so text below the fold can be found without scrolling.
+     * With a filter only elements whose text contains it are listed.
+     */
+    public String read(int waitMs, String filter) throws Exception {
         ScreenService s = ScreenService.get();
         if (s == null) return NOT_ENABLED;
         if (waitMs > 0) Thread.sleep(Math.min(waitMs, 10000));
@@ -89,16 +115,20 @@ public class ScreenTools {
         StringBuilder sb = new StringBuilder("App in foreground: ").append(root.getPackageName())
                 .append(" | screen ").append(dm.widthPixels).append('x').append(dm.heightPixels).append('\n')
                 .append("Format: [index] (types) \"text / description\" id=… @centerX,centerY\n");
-        walk(root, sb);
-        if (lastNodes.isEmpty()) sb.append("(no readable elements; the screen may be a video/canvas — tap by coordinates)\n");
-        return Tools.clip(sb.toString(), 14000);
+        String f = filter == null ? "" : filter.toLowerCase(Locale.ROOT).trim();
+        walk(root, sb, f);
+        if (lastNodes.isEmpty()) sb.append(f.isEmpty()
+                ? "(no readable elements; the screen may be a canvas/image — use screen_capture to look at it)\n"
+                : "(no element contains '" + filter + "')\n");
+        return Tools.clip(sb.toString(), 16000);
     }
 
-    private void walk(AccessibilityNodeInfo n, StringBuilder sb) {
-        if (n == null || lastNodes.size() >= 250) return;
-        if (!n.isVisibleToUser()) return;
+    private void walk(AccessibilityNodeInfo n, StringBuilder sb, String filter) {
+        if (n == null || lastNodes.size() >= 400) return;
         String lbl = label(n);
-        boolean interesting = !lbl.isEmpty() || n.isClickable() || n.isEditable() || n.isScrollable() || n.isCheckable();
+        boolean visible = n.isVisibleToUser();
+        boolean interesting = !lbl.isEmpty() || (visible && (n.isClickable() || n.isEditable() || n.isScrollable() || n.isCheckable()));
+        if (interesting && !filter.isEmpty()) interesting = lbl.toLowerCase(Locale.ROOT).contains(filter);
         if (interesting) {
             Rect r = new Rect();
             n.getBoundsInScreen(r);
@@ -106,18 +136,89 @@ public class ScreenTools {
             lastNodes.add(n);
             sb.append('[').append(idx).append("] ");
             StringBuilder t = new StringBuilder();
+            if (!visible) t.append("offscreen,");
             if (n.isClickable()) t.append("btn,");
             if (n.isEditable()) t.append("input,");
             if (n.isScrollable()) t.append("scroll,");
             if (n.isCheckable()) t.append(n.isChecked() ? "checked," : "unchecked,");
             if (n.isFocused()) t.append("focused,");
             if (t.length() > 0) sb.append('(').append(t.substring(0, t.length() - 1)).append(") ");
-            if (!lbl.isEmpty()) sb.append('"').append(lbl.length() > 90 ? lbl.substring(0, 90) + "…" : lbl).append("\" ");
+            if (!lbl.isEmpty()) sb.append('"').append(lbl.length() > 120 ? lbl.substring(0, 120) + "…" : lbl).append("\" ");
             String id = n.getViewIdResourceName();
             if (id != null) sb.append("id=").append(id.substring(id.indexOf('/') + 1)).append(' ');
-            sb.append('@').append(r.centerX()).append(',').append(r.centerY()).append('\n');
+            if (visible) sb.append('@').append(r.centerX()).append(',').append(r.centerY());
+            sb.append('\n');
         }
-        for (int i = 0; i < n.getChildCount(); i++) walk(n.getChild(i), sb);
+        for (int i = 0; i < n.getChildCount(); i++) walk(n.getChild(i), sb, filter);
+    }
+
+    /** All text on the current screen (including offscreen web content), for pattern searches. */
+    public String allText() {
+        ScreenService s = ScreenService.get();
+        AccessibilityNodeInfo root = s == null ? null : s.getRootInActiveWindow();
+        if (root == null || guard(root.getPackageName()) != null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (AccessibilityNodeInfo n : allNodes(root)) {
+            String l = label(n);
+            if (!l.isEmpty()) sb.append(l).append(" | ");
+        }
+        return sb.toString();
+    }
+
+    private List<AccessibilityNodeInfo> allNodes(AccessibilityNodeInfo root) {
+        List<AccessibilityNodeInfo> out = new ArrayList<>();
+        java.util.ArrayDeque<AccessibilityNodeInfo> q = new java.util.ArrayDeque<>();
+        q.add(root);
+        while (!q.isEmpty() && out.size() < 3000) {
+            AccessibilityNodeInfo n = q.poll();
+            out.add(n);
+            for (int i = 0; i < n.getChildCount(); i++) { AccessibilityNodeInfo c = n.getChild(i); if (c != null) q.add(c); }
+        }
+        return out;
+    }
+
+    /**
+     * Takes a temporary screenshot (Android 11+) of the authorized app in front and returns a JPEG file
+     * in the cache. The caller must delete it after use.
+     */
+    public File screenshot() throws Exception {
+        ScreenService s = ScreenService.get();
+        if (s == null) throw new Exception(NOT_ENABLED);
+        if (Build.VERSION.SDK_INT < 30) throw new Exception("Screenshots need Android 11 or newer.");
+        AccessibilityNodeInfo root = s.getRootInActiveWindow();
+        String blocked = root == null ? null : guard(root.getPackageName());
+        if (blocked != null) throw new Exception(blocked);
+        CountDownLatch latch = new CountDownLatch(1);
+        android.graphics.Bitmap[] out = {null};
+        String[] err = {null};
+        s.takeScreenshot(android.view.Display.DEFAULT_DISPLAY, ctx.getMainExecutor(),
+                new AccessibilityService.TakeScreenshotCallback() {
+                    @Override public void onSuccess(AccessibilityService.ScreenshotResult r) {
+                        try {
+                            android.hardware.HardwareBuffer hb = r.getHardwareBuffer();
+                            android.graphics.Bitmap hw = android.graphics.Bitmap.wrapHardwareBuffer(hb, r.getColorSpace());
+                            out[0] = hw == null ? null : hw.copy(android.graphics.Bitmap.Config.ARGB_8888, false);
+                            hb.close();
+                        } catch (Exception e) { err[0] = e.toString(); }
+                        latch.countDown();
+                    }
+                    @Override public void onFailure(int code) { err[0] = "error code " + code; latch.countDown(); }
+                });
+        latch.await(10, TimeUnit.SECONDS);
+        if (out[0] == null) throw new Exception("Screenshot failed: " + (err[0] == null ? "timeout" : err[0]));
+        android.graphics.Bitmap bmp = out[0];
+        int max = Math.max(bmp.getWidth(), bmp.getHeight());
+        if (max > 1600) {
+            float k = 1600f / max;
+            bmp = android.graphics.Bitmap.createScaledBitmap(bmp, Math.round(bmp.getWidth() * k), Math.round(bmp.getHeight() * k), true);
+        }
+        File dir = new File(ctx.getCacheDir(), "screens");
+        dir.mkdirs();
+        File f = new File(dir, "shot_" + System.currentTimeMillis() + ".jpg");
+        try (java.io.FileOutputStream os = new java.io.FileOutputStream(f)) {
+            bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, os);
+        }
+        return f;
     }
 
     // ------------------------------------------------------------------ find

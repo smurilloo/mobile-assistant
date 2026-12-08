@@ -60,6 +60,19 @@ public class AgentService extends Service {
         try { c.getSystemService(NotificationManager.class).notify(ID_CONFIRM, n); } catch (Exception ignored) {}
     }
 
+    /** Tells the user (who may be in Brave or another app) that the task finished. */
+    public static void notifyDone(Context c) {
+        channels(c);
+        Notification n = new Notification.Builder(c, CH_CONFIRM)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle("Mobile Assistant terminó la tarea")
+                .setContentText("Toca para ver la respuesta")
+                .setContentIntent(openApp(c))
+                .setAutoCancel(true)
+                .build();
+        try { c.getSystemService(NotificationManager.class).notify(ID_CONFIRM, n); } catch (Exception ignored) {}
+    }
+
     public static void cancelConfirm(Context c) {
         c.getSystemService(NotificationManager.class).cancel(ID_CONFIRM);
     }

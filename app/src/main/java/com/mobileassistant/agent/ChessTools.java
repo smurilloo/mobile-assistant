@@ -160,6 +160,48 @@ public final class ChessTools {
         return m.find() ? m.group(1) : null;
     }
 
+    /**
+     * Finds a puzzle id in screen text: "Puzzle #abc12" / "Problema #abc12" / "#abc12" near the word puzzle,
+     * or a link lichess.org/training/abc12. Returns null if none.
+     */
+    static String findPuzzleIdInText(String text) {
+        if (text == null) return null;
+        Matcher m = Pattern.compile("(?i)(puzzle|puzle|problema|ejercicio|rompecabezas)[^#|]{0,20}\\|?\\s*#([A-Za-z0-9]{5})(?![A-Za-z0-9])").matcher(text);
+        if (m.find()) return m.group(2);
+        m = Pattern.compile("training/([A-Za-z0-9]{5})(?![A-Za-z0-9])").matcher(text);
+        while (m.find()) if (!m.group(1).equalsIgnoreCase("daily") && !m.group(1).equalsIgnoreCase("dashb")) return m.group(1);
+        int p = text.toLowerCase(Locale.ROOT).indexOf("puzzle");
+        if (p >= 0) {
+            m = Pattern.compile("#([A-Za-z0-9]{5})(?![A-Za-z0-9])").matcher(text.substring(p));
+            if (m.find()) return m.group(1);
+        }
+        return null;
+    }
+
+    /** Extracts and validates "FEN: <placement> <w|b>" from a vision model answer. Returns a full FEN or null. */
+    static String fenFromVision(String answer) {
+        Matcher m = Pattern.compile("FEN:\\s*`?([pnbrqkPNBRQK1-8]+(?:/[pnbrqkPNBRQK1-8]+){7})(?:\\s+([wb]))?").matcher(answer);
+        if (!m.find()) return null;
+        String placement = m.group(1);
+        for (String rank : placement.split("/")) {
+            int n = 0;
+            for (char ch : rank.toCharArray()) n += Character.isDigit(ch) ? ch - '0' : 1;
+            if (n != 8) return null;
+        }
+        if (placement.chars().filter(ch -> ch == 'K').count() != 1 || placement.chars().filter(ch -> ch == 'k').count() != 1) return null;
+        return placement + " " + (m.group(2) == null ? "w" : m.group(2)) + " - - 0 1";
+    }
+
+    static final String VISION_FEN_PROMPT =
+            "This is a phone screenshot of a chess website or app. Find the chessboard.\n"
+                    + "1) Orientation: are the WHITE pieces at the bottom or at the top?\n"
+                    + "2) Side to move: look for text like 'Your turn', 'Find the best move for white/black', 'Tu turno', "
+                    + "'Encuentra la mejor jugada para las blancas/negras'. If you play the side at the bottom, that side moves.\n"
+                    + "3) Read the board square by square. Write ranks from 8 down to 1 (from White's point of view, files a..h), "
+                    + "each as 8 symbols: K Q R B N P for white, k q r b n p for black, '.' for empty. "
+                    + "Careful: bishops have a pointed mitre with a slit, queens a crown with several points; count pieces.\n"
+                    + "4) Last line, exactly: FEN: <piece placement> <w or b>";
+
     public static String analyze(String puzzle, String fen, int movesPlayed, int top) throws Exception {
         top = Math.max(1, Math.min(top <= 0 ? 4 : top, 5));
         StringBuilder out = new StringBuilder();

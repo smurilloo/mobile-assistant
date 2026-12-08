@@ -35,7 +35,7 @@ public class SettingsActivity extends Activity {
     private static final int MUTED = Color.parseColor("#9CA3AF");
 
     private Spinner spinner;
-    private EditText keyEt, modelEt, urlEt, stepsEt;
+    private EditText keyEt, modelEt, urlEt, stepsEt, visionEt;
     private CheckBox showKey, confirmAll;
     private String shownId;
 
@@ -96,6 +96,9 @@ public class SettingsActivity extends Activity {
         pick.setAllCaps(false);
         pick.setOnClickListener(v -> pickModel());
         root.addView(pick);
+
+        label(root, "Modelo de visión (para pantallazos; debe aceptar imágenes)");
+        visionEt = field(root, "modelo con visión");
 
         label(root, "URL base (API compatible con OpenAI)");
         urlEt = field(root, "https://…/v1");
@@ -173,12 +176,14 @@ public class SettingsActivity extends Activity {
         shownId = id;
         keyEt.setText(Prefs.key(this, id));
         modelEt.setText(Prefs.model(this, id));
+        visionEt.setText(Prefs.visionModel(this, id));
         urlEt.setText(Prefs.baseUrl(this, id));
     }
 
     private void storeShown() {
         if (shownId != null)
             Prefs.save(this, shownId, keyEt.getText().toString(), modelEt.getText().toString(), urlEt.getText().toString());
+        if (shownId != null) Prefs.setVisionModel(this, shownId, visionEt.getText().toString());
     }
 
     private void saveAll() {
